@@ -7338,10 +7338,10 @@ func (s *Store) FormatCompactionContext(ctx context.Context, sessionID string) (
 // content preview; otherwise it appends up to 300 chars of obs.Content.
 func writeObservationBullet(b *strings.Builder, obs Observation, compact bool) {
 	if compact {
-		fmt.Fprintf(b, "- [%s] **%s**\n", obs.Type, obs.Title)
+		fmt.Fprintf(b, "- [%s] **%s** (#%d)\n", obs.Type, obs.Title, obs.ID)
 	} else {
-		fmt.Fprintf(b, "- [%s] **%s**: %s\n",
-			obs.Type, obs.Title, truncate(obs.Content, 300))
+		fmt.Fprintf(b, "- [%s] **%s** (#%d): %s\n",
+			obs.Type, obs.Title, obs.ID, truncate(obs.Content, 300))
 	}
 }
 

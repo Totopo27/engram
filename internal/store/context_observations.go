@@ -24,11 +24,11 @@ func (s *Store) queryContextSection(ctx context.Context, db contextSectionQuerye
 	return sqlRowScanner{rows: rows}, nil
 }
 
-// Compact context renders only type and title. Keep full observations for all
+// Compact context renders only id, type, and title. Keep full observations for all
 // other callers, including the public pinned-observation API.
 func contextObservationColumns(compact bool) string {
 	if compact {
-		return "type, title"
+		return "id, type, title"
 	}
 	return observationSelectColumns
 }
@@ -45,7 +45,7 @@ func (s *Store) queryContextObservations(ctx context.Context, db contextSectionQ
 	for rows.Next() {
 		var obs Observation
 		if compact {
-			err = rows.Scan(&obs.Type, &obs.Title)
+			err = rows.Scan(&obs.ID, &obs.Type, &obs.Title)
 		} else {
 			err = scanObservationRow(rows, &obs)
 		}
