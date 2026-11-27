@@ -125,7 +125,7 @@ func TestCompactProjectionOutputCompatibility(t *testing.T) {
 				// only the known fixture previews before applying the existing byte policy.
 				for i, line := range lines {
 					if strings.HasPrefix(line, "- [") {
-						line = strings.TrimSuffix(line, ": "+truncate(strings.Repeat("x", 1024), 300))
+						line = strings.TrimSuffix(line, ": "+BuildSignalPreview(strings.Repeat("x", 1024), DefaultPreviewMaxRunes))
 						line = strings.TrimSuffix(line, ": old body")
 						lines[i] = line
 					}

@@ -6476,7 +6476,7 @@ func (s *Store) SearchPreviewsContext(ctx context.Context, query string, opts Se
 	if strings.Contains(query, "/") {
 		tkSQL := `
 			SELECT id, ifnull(sync_id, '') as sync_id, type, title,
-			       substr(content, 1, 300) as preview, length(content) > 300 as truncated,
+			       substr(content, 1, 4096) as preview, length(content) > 300 as truncated,
 			       project, topic_key, scope, org, review_after, pinned, created_at
 			FROM observations
 			WHERE topic_key = ? AND deleted_at IS NULL
@@ -6604,7 +6604,7 @@ func buildSearchFTSQuery(ftsQuery string, shortTerms []string, opts SearchOption
 
 func buildSearchPreviewFTSQuery(ftsQuery string, shortTerms []string, opts SearchOptions, limit int) (string, []any) {
 	return buildSearchFTSQueryWithColumns(`o.id, ifnull(o.sync_id, '') as sync_id, o.type, o.title,
-	       substr(o.content, 1, 300) as preview, length(o.content) > 300 as truncated,
+	       substr(o.content, 1, 4096) as preview, length(o.content) > 300 as truncated,
 	       o.project, o.topic_key, o.scope, o.org, o.review_after, o.pinned, o.created_at`, ftsQuery, shortTerms, opts, limit)
 }
 
@@ -6821,7 +6821,7 @@ func buildSearchLIKEQuery(terms []string, opts SearchOptions, limit int) (string
 
 func buildSearchPreviewLIKEQuery(terms []string, opts SearchOptions, limit int) (string, []any) {
 	return buildSearchLIKEQueryWithColumns(`o.id, ifnull(o.sync_id, '') as sync_id, o.type, o.title,
-	       substr(o.content, 1, 300) as preview, length(o.content) > 300 as truncated,
+	       substr(o.content, 1, 4096) as preview, length(o.content) > 300 as truncated,
 	       o.project, o.topic_key, o.scope, o.org, o.review_after, o.pinned, o.created_at`, terms, opts, limit)
 }
 
@@ -7341,7 +7341,7 @@ func writeObservationBullet(b *strings.Builder, obs Observation, compact bool) {
 		fmt.Fprintf(b, "- [%s] **%s** (#%d)\n", obs.Type, obs.Title, obs.ID)
 	} else {
 		fmt.Fprintf(b, "- [%s] **%s** (#%d): %s\n",
-			obs.Type, obs.Title, obs.ID, truncate(obs.Content, 300))
+			obs.Type, obs.Title, obs.ID, BuildSignalPreview(obs.Content, DefaultPreviewMaxRunes))
 	}
 }
 
@@ -14160,7 +14160,11 @@ func scanSearchPreviewRow(scanner observationScanner, r *SearchPreviewResult, wi
 	if withRank {
 		dest = append(dest, &r.Rank)
 	}
-	return scanner.Scan(dest...)
+	if err := scanner.Scan(dest...); err != nil {
+		return err
+	}
+	r.Preview = BuildSignalPreview(r.Preview, DefaultPreviewMaxRunes)
+	return nil
 }
 
 func (s *Store) queryObservations(query string, args ...any) ([]Observation, error) {
