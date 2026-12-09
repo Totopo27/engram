@@ -46,7 +46,8 @@ func BuildSignalPreview(content string, maxRunes int) string {
 		return cleaned
 	}
 
-	secs := parsePreviewSections(cleaned)
+	parsed := parsePreviewSections(cleaned)
+	secs := parsed.sections
 
 	what := cleanPreviewSection(secs[prevSecWhat])
 	learned := cleanPreviewSection(secs[prevSecLearned])
@@ -58,8 +59,11 @@ func BuildSignalPreview(content string, maxRunes int) string {
 	accomplished := cleanPreviewSection(secs[prevSecAccomplished])
 	discoveries := cleanPreviewSection(secs[prevSecDiscoveries])
 
-	// Priority 1: Observation format — What + Learned (Signal-First).
+	// Priority 1: Observation format — What + bounded Where (when present) + Learned (Signal-First).
 	if what != "" && learned != "" {
+		if where != "" {
+			return formatPreviewTriple("What: ", what, " | Where: ", where, " | Learned: ", learned, maxRunes, 35, 22, 60)
+		}
 		return formatPreviewPair("What: ", what, " | Learned: ", learned, maxRunes, 45)
 	}
 	// Priority 2: Session summary format — Goal + Next Steps.
@@ -68,9 +72,18 @@ func BuildSignalPreview(content string, maxRunes int) string {
 	}
 	// Priority 3: Observation with Learned only (no explicit What).
 	if learned != "" {
-		lead := previewLeadSummary(cleaned, secs[prevSecLearned])
-		if lead != "" {
+		lead := cleanPreviewSection(parsed.lead)
+		if lead != "" && lead != learned {
+			if where != "" {
+				return formatPreviewTriple("", lead, " | Where: ", where, " | Learned: ", learned, maxRunes, 35, 22, 60)
+			}
 			return formatPreviewPair("", lead, " | Learned: ", learned, maxRunes, 40)
+		}
+		if where != "" {
+			return formatPreviewPair("Where: ", where, " | Learned: ", learned, maxRunes, 35)
+		}
+		if why != "" {
+			return formatPreviewPair("Why: ", why, " | Learned: ", learned, maxRunes, 40)
 		}
 		return truncatePreviewRunes("Learned: "+learned, maxRunes)
 	}
@@ -163,9 +176,16 @@ func indexASCIIFold(s, lowerNeedle string) int {
 	return -1
 }
 
-func parsePreviewSections(s string) [10]string {
+type previewSections struct {
+	sections [10]string
+	lead     string
+}
+
+func parsePreviewSections(s string) previewSections {
 	var builders [10]strings.Builder
+	var leadBuilder strings.Builder
 	current := prevSecNone
+	seenHeader := false
 	inFence := false
 
 	start := 0
@@ -184,32 +204,175 @@ func parsePreviewSections(s string) [10]string {
 			inFence = !inFence
 			continue
 		}
-		if inFence {
+		if inFence || trimmed == "" {
+			continue
+		}
+		if trimmed == "---" || trimmed == "***" {
+			current = prevSecNone
 			continue
 		}
 
 		if kind, rest, ok := matchPreviewHeader(trimmed); ok {
 			current = kind
-			if current != prevSecOther && rest != "" {
-				appendPreviewLine(&builders[current], rest)
+			seenHeader = true
+			if rest != "" {
+				parsePreviewInline(rest, &current, &seenHeader, &builders, &leadBuilder, false)
 			}
 			continue
 		}
 
-		if current != prevSecNone && current != prevSecOther && trimmed != "" {
-			if trimmed == "---" || trimmed == "***" {
-				current = prevSecNone
-				continue
-			}
-			appendPreviewLine(&builders[current], stripPreviewBullet(trimmed))
+		parsePreviewInline(trimmed, &current, &seenHeader, &builders, &leadBuilder, true)
+	}
+
+	var out previewSections
+	for i := range builders {
+		out.sections[i] = builders[i].String()
+	}
+	out.lead = leadBuilder.String()
+	return out
+}
+
+func parsePreviewInline(
+	text string,
+	current *previewSectionKind,
+	seenHeader *bool,
+	builders *[10]strings.Builder,
+	leadBuilder *strings.Builder,
+	lineStart bool,
+) {
+	inBacktick := false
+	segStart := 0
+	isLineLead := lineStart
+
+	flush := func(end int) {
+		if end <= segStart {
+			return
+		}
+		seg := strings.TrimSpace(text[segStart:end])
+		if seg == "" {
+			return
+		}
+		if isLineLead && segStart == 0 {
+			seg = stripPreviewBullet(seg)
+		}
+		if *current != prevSecNone && *current != prevSecOther {
+			appendPreviewLine(&builders[*current], seg)
+		} else if *current == prevSecNone && !*seenHeader {
+			appendPreviewLine(leadBuilder, seg)
 		}
 	}
 
-	var out [10]string
-	for i := range builders {
-		out[i] = builders[i].String()
+	i := 0
+	for i < len(text) {
+		if text[i] == '`' {
+			inBacktick = !inBacktick
+			i++
+			continue
+		}
+		if inBacktick {
+			i++
+			continue
+		}
+
+		atCandidatePos := (i == segStart && *current != prevSecNone) || (i > segStart && (text[i-1] == ' ' || text[i-1] == '\t'))
+		if atCandidatePos {
+			j := i - 1
+			for j >= segStart && (text[j] == ' ' || text[j] == '\t') {
+				j--
+			}
+			hasBoundary := j < segStart || text[j] == '.' || text[j] == '!' || text[j] == '?' || text[j] == ';' || text[j] == '|' || text[j] == ')'
+			trimEnd := j + 1
+			if j >= segStart && (text[j] == ';' || text[j] == '|') {
+				trimEnd = j
+			}
+
+			if kind, nextPos, ok := matchInlinePreviewHeader(text[i:], hasBoundary); ok {
+				flush(trimEnd)
+				*current = kind
+				*seenHeader = true
+				segStart = i + nextPos
+				i = segStart
+				isLineLead = false
+				continue
+			}
+		}
+
+		i++
 	}
-	return out
+
+	flush(len(text))
+}
+
+func matchInlinePreviewHeader(s string, hasBoundary bool) (previewSectionKind, int, bool) {
+	if s == "" {
+		return prevSecNone, 0, false
+	}
+
+	if strings.HasPrefix(s, "**") {
+		end := strings.Index(s[2:], "**")
+		if end <= 0 || end > 32 {
+			return prevSecNone, 0, false
+		}
+		inner := s[2 : 2+end]
+		afterPos := 2 + end + 2
+		var label string
+		if strings.HasSuffix(inner, ":") {
+			label = strings.TrimSpace(strings.TrimSuffix(inner, ":"))
+		} else if afterPos < len(s) && s[afterPos] == ':' {
+			label = strings.TrimSpace(inner)
+			afterPos++
+		} else {
+			return prevSecNone, 0, false
+		}
+		if afterPos < len(s) && s[afterPos] != ' ' && s[afterPos] != '\t' {
+			return prevSecNone, 0, false
+		}
+		k, ok := classifyPreviewLabel(label)
+		if !ok {
+			return prevSecNone, 0, false
+		}
+		for afterPos < len(s) && (s[afterPos] == ' ' || s[afterPos] == '\t') {
+			afterPos++
+		}
+		return k, afterPos, true
+	}
+
+	if s[0] < 'A' || s[0] > 'Z' {
+		return prevSecNone, 0, false
+	}
+	limit := min(len(s), 25)
+	colon := strings.IndexByte(s[:limit], ':')
+	if colon <= 0 {
+		return prevSecNone, 0, false
+	}
+	afterPos := colon + 1
+	if afterPos < len(s) && s[afterPos] != ' ' && s[afterPos] != '\t' {
+		return prevSecNone, 0, false
+	}
+	label := s[:colon]
+	k, ok := classifyPreviewLabel(label)
+	if !ok {
+		return prevSecNone, 0, false
+	}
+	if !hasBoundary && !isInlineCoreLabel(label) {
+		return prevSecNone, 0, false
+	}
+	for afterPos < len(s) && (s[afterPos] == ' ' || s[afterPos] == '\t') {
+		afterPos++
+	}
+	return k, afterPos, true
+}
+
+func isInlineCoreLabel(label string) bool {
+	switch strings.ToLower(strings.TrimSpace(label)) {
+	case "what", "qué", "que",
+		"why", "por qué", "por que",
+		"where", "dónde", "donde",
+		"learned", "learning", "learnings", "key learnings", "aprendido", "aprendizajes", "gotchas":
+		return true
+	default:
+		return false
+	}
 }
 
 func appendPreviewLine(b *strings.Builder, text string) {
@@ -358,16 +521,81 @@ func stripPreviewInlineMarkdown(s string) string {
 	return strings.Join(strings.Fields(s), " ")
 }
 
-func previewLeadSummary(cleaned, learnedRaw string) string {
-	cut := indexASCIIFold(cleaned, "learned")
-	if cut <= 0 {
-		return ""
+func formatPreviewTriple(prefixA, valA, sepB, valB, sepC, valC string, maxRunes, pctA, pctB, maxB int) string {
+	overhead := utf8.RuneCountInString(prefixA) + utf8.RuneCountInString(sepB) + utf8.RuneCountInString(sepC)
+	avail := maxRunes - overhead
+	if avail < 24 {
+		return formatPreviewPair(prefixA, valA, sepC, valC, maxRunes, 45)
 	}
-	lead := cleanPreviewSection(cleaned[:cut])
-	if lead == "" || lead == cleanPreviewSection(learnedRaw) {
-		return ""
+
+	rA := []rune(valA)
+	rB := []rune(valB)
+	rC := []rune(valC)
+
+	capA := max(4, avail*pctA/100)
+	capB := avail * pctB / 100
+	if maxB > 0 && capB > maxB {
+		capB = maxB
 	}
-	return lead
+	capB = max(4, capB)
+	capC := avail - capA - capB
+	if capC < 4 {
+		return formatPreviewPair(prefixA, valA, sepC, valC, maxRunes, 45)
+	}
+
+	surplus := 0
+	if len(rA) < capA {
+		surplus += capA - len(rA)
+		capA = len(rA)
+	}
+	if len(rB) < capB {
+		surplus += capB - len(rB)
+		capB = len(rB)
+	}
+	if len(rC) < capC {
+		surplus += capC - len(rC)
+		capC = len(rC)
+	}
+
+	// Redistribute surplus to A (What/Lead) and C (Learned) first before expanding Where (B).
+	if surplus > 0 {
+		needA := max(0, len(rA)-capA)
+		needC := max(0, len(rC)-capC)
+		if needA > 0 && needC > 0 {
+			giveA := min(needA, surplus*45/100)
+			capA += giveA
+			surplus -= giveA
+			needA -= giveA
+
+			giveC := min(needC, surplus)
+			capC += giveC
+			surplus -= giveC
+			needC -= giveC
+		}
+		if surplus > 0 && needC > 0 {
+			giveC := min(needC, surplus)
+			capC += giveC
+			surplus -= giveC
+		}
+		if surplus > 0 && needA > 0 {
+			giveA := min(needA, surplus)
+			capA += giveA
+			surplus -= giveA
+		}
+		if surplus > 0 && len(rB) > capB {
+			giveB := min(len(rB)-capB, surplus)
+			capB += giveB
+		}
+	}
+
+	partA := truncatePreviewRuneSlice(rA, capA)
+	partB := truncatePreviewRuneSlice(rB, capB)
+	partC := truncatePreviewRuneSlice(rC, capC)
+	out := prefixA + partA + sepB + partB + sepC + partC
+	if utf8.RuneCountInString(out) > maxRunes {
+		return truncatePreviewRunes(out, maxRunes)
+	}
+	return out
 }
 
 func formatPreviewPair(prefixA, valA, sepB, valB string, maxRunes, pctA int) string {
