@@ -222,7 +222,7 @@ func TestOlderHistoryPublicDisabledDefaults(t *testing.T) {
 		t.Fatal("zero-value default changed")
 	}
 	opts := ContextOptions{Sessions: -1, Prompts: -1, Pinned: -1, Observations: 1, Compact: true}
-	want := "## Memory from Previous Sessions\n\n### Recent Observations\n- [decision] **sample**\n\n"
+	want := "## Memory from Previous Sessions\n\n### Recent Observations\n- [decision] **sample** (#4)\n\n"
 	if got := historyFormat(t, s, opts); got != want {
 		t.Fatalf("disabled contract: %q", got)
 	}
