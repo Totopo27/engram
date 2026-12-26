@@ -6375,6 +6375,10 @@ func (s *Store) SearchContext(ctx context.Context, query string, opts SearchOpti
 		}
 	}
 
+	fetchLimit := limit
+	if len(directResults) == 0 && limit > 1 {
+		fetchLimit = mmrPoolLimit(limit)
+	}
 	var sqlQ string
 	var args []any
 	ftsQuery, shortTerms, onlyShort, err := planSearch(query, opts.MatchMode)
@@ -6382,9 +6386,9 @@ func (s *Store) SearchContext(ctx context.Context, query string, opts SearchOpti
 		return nil, err
 	}
 	if onlyShort {
-		sqlQ, args = buildSearchLIKEQuery(shortTerms, opts, limit)
+		sqlQ, args = buildSearchLIKEQuery(shortTerms, opts, fetchLimit)
 	} else {
-		sqlQ, args = buildSearchFTSQuery(ftsQuery, shortTerms, opts, limit)
+		sqlQ, args = buildSearchFTSQuery(ftsQuery, shortTerms, opts, fetchLimit)
 	}
 	rows, err := s.queryItContextHook(ctx, sqlQ, args...)
 	if err != nil {
@@ -6435,7 +6439,9 @@ func (s *Store) SearchContext(ctx context.Context, query string, opts SearchOpti
 		return nil, err
 	}
 
-	if len(results) > limit {
+	if len(directResults) == 0 && limit > 1 {
+		results = mmrRerankSearchResults(results, limit)
+	} else if len(results) > limit {
 		results = results[:limit]
 	}
 	return results, nil
@@ -6524,6 +6530,10 @@ func (s *Store) SearchPreviewsContext(ctx context.Context, query string, opts Se
 		}
 	}
 
+	fetchLimit := limit
+	if len(directResults) == 0 && limit > 1 {
+		fetchLimit = mmrPoolLimit(limit)
+	}
 	var sqlQ string
 	var args []any
 	ftsQuery, shortTerms, onlyShort, err := planSearch(query, opts.MatchMode)
@@ -6531,9 +6541,9 @@ func (s *Store) SearchPreviewsContext(ctx context.Context, query string, opts Se
 		return nil, err
 	}
 	if onlyShort {
-		sqlQ, args = buildSearchPreviewLIKEQuery(shortTerms, opts, limit)
+		sqlQ, args = buildSearchPreviewLIKEQuery(shortTerms, opts, fetchLimit)
 	} else {
-		sqlQ, args = buildSearchPreviewFTSQuery(ftsQuery, shortTerms, opts, limit)
+		sqlQ, args = buildSearchPreviewFTSQuery(ftsQuery, shortTerms, opts, fetchLimit)
 	}
 	rows, err := s.queryItContextHook(ctx, sqlQ, args...)
 	if err != nil {
@@ -6573,7 +6583,9 @@ func (s *Store) SearchPreviewsContext(ctx context.Context, query string, opts Se
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	if len(results) > limit {
+	if len(directResults) == 0 && limit > 1 {
+		results = mmrRerankSearchPreviewResults(results, limit)
+	} else if len(results) > limit {
 		results = results[:limit]
 	}
 	return results, nil
@@ -7157,8 +7169,15 @@ func (s *Store) FormatContextWithOptionsContext(ctx context.Context, project, sc
 		if limit == 0 {
 			limit = s.cfg.MaxContextResults
 		}
-		if observations, err = s.recentUnpinnedObservations(ctx, project, scope, limit, opts.Compact); err != nil {
+		fetchLimit := limit
+		if opts.Observations == 0 && limit > 1 {
+			fetchLimit = mmrPoolLimit(limit)
+		}
+		if observations, err = s.recentUnpinnedObservations(ctx, project, scope, fetchLimit, opts.Compact); err != nil {
 			return "", err
+		}
+		if opts.Observations == 0 && limit > 1 {
+			observations = mmrSelectObservations(observations, limit)
 		}
 	}
 
