@@ -454,6 +454,8 @@ const (
 	searchRecencyHalfScoreDays      = 30.0
 	searchStabilityBoost            = 0.04
 	searchStabilityDiminishingScale = 4.0
+	searchExactTitleBoost           = 0.25
+	searchPhraseTitleBoost          = 0.12
 )
 
 // decayReviewAfterMonths maps observation type → month offset for review_after.
@@ -5503,26 +5505,60 @@ func (s *Store) compactionPrompts(ctx context.Context, sessionID, project string
 	return results, rows.Err()
 }
 
+// PromptSearchOptions configures prompt full-text search behavior.
+type PromptSearchOptions struct {
+	Project   string
+	Limit     int
+	MatchMode string // "" or "all" (default) | "any"
+}
+
 func (s *Store) SearchPrompts(query string, project string, limit int) ([]Prompt, error) {
+	return s.SearchPromptsWithOptions(query, PromptSearchOptions{
+		Project: project,
+		Limit:   limit,
+	})
+}
+
+func (s *Store) SearchPromptsWithOptions(query string, opts PromptSearchOptions) ([]Prompt, error) {
+	mode := opts.MatchMode
+	if mode == "" {
+		mode = "all"
+	}
+	if mode != "all" && mode != "any" {
+		return nil, fmt.Errorf("invalid match_mode %q: must be \"all\" or \"any\"", opts.MatchMode)
+	}
 	if err := validateFTSQueryLength(query); err != nil {
 		return nil, err
 	}
+	limit := opts.Limit
 	if limit <= 0 {
 		limit = 10
 	}
 
-	var sql string
+	var sqlQ string
 	var args []any
-	if hasShortFTSTerm(query) {
-		if err := validateShortTermFTSQuery(query); err != nil {
+	if mode == "all" {
+		if hasShortFTSTerm(query) {
+			if err := validateShortTermFTSQuery(query); err != nil {
+				return nil, err
+			}
+			sqlQ, args = buildPromptLIKEQueryWithMode(searchTerms(query), opts.Project, limit, mode)
+		} else {
+			sqlQ, args = buildSearchPromptsFTSQuery(sanitizeFTS(query), opts.Project, limit)
+		}
+	} else {
+		ftsQuery, shortTerms, onlyShort, err := planSearch(query, "any")
+		if err != nil {
 			return nil, err
 		}
-		sql, args = buildPromptLIKEQuery(query, project, limit)
-	} else {
-		sql, args = buildSearchPromptsFTSQuery(sanitizeFTS(query), project, limit)
+		if onlyShort {
+			sqlQ, args = buildPromptLIKEQueryWithMode(shortTerms, opts.Project, limit, "any")
+		} else {
+			sqlQ, args = buildSearchPromptsFTSQuery(ftsQuery, opts.Project, limit)
+		}
 	}
 
-	rows, err := s.queryItHook(s.db, sql, args...)
+	rows, err := s.queryItHook(s.db, sqlQ, args...)
 	if err != nil {
 		return nil, fmt.Errorf("search prompts: %w", err)
 	}
@@ -6384,7 +6420,7 @@ func (s *Store) SearchContext(ctx context.Context, query string, opts SearchOpti
 	if onlyShort {
 		sqlQ, args = buildSearchLIKEQuery(shortTerms, opts, limit)
 	} else {
-		sqlQ, args = buildSearchFTSQuery(ftsQuery, shortTerms, opts, limit)
+		sqlQ, args = buildSearchFTSQueryForQuery(ftsQuery, shortTerms, query, opts, limit)
 	}
 	rows, err := s.queryItContextHook(ctx, sqlQ, args...)
 	if err != nil {
@@ -6533,7 +6569,7 @@ func (s *Store) SearchPreviewsContext(ctx context.Context, query string, opts Se
 	if onlyShort {
 		sqlQ, args = buildSearchPreviewLIKEQuery(shortTerms, opts, limit)
 	} else {
-		sqlQ, args = buildSearchPreviewFTSQuery(ftsQuery, shortTerms, opts, limit)
+		sqlQ, args = buildSearchPreviewFTSQueryForQuery(ftsQuery, shortTerms, query, opts, limit)
 	}
 	rows, err := s.queryItContextHook(ctx, sqlQ, args...)
 	if err != nil {
@@ -6598,45 +6634,99 @@ func buildSearchPromptsFTSQuery(ftsQuery, project string, limit int) (string, []
 }
 
 func buildSearchFTSQuery(ftsQuery string, shortTerms []string, opts SearchOptions, limit int) (string, []any) {
+	return buildSearchFTSQueryForQuery(ftsQuery, shortTerms, "", opts, limit)
+}
+
+func buildSearchFTSQueryForQuery(ftsQuery string, shortTerms []string, rawQuery string, opts SearchOptions, limit int) (string, []any) {
 	return buildSearchFTSQueryWithColumns(`o.id, ifnull(o.sync_id, '') as sync_id, o.session_id, o.type, o.title, o.content, o.tool_name, o.project,
-	       o.scope, o.org, o.topic_key, o.revision_count, o.duplicate_count, o.last_seen_at, o.review_after, o.pinned, o.created_at, o.updated_at, o.deleted_at, o.superseded_by_sync_id`, ftsQuery, shortTerms, opts, limit)
+	       o.scope, o.org, o.topic_key, o.revision_count, o.duplicate_count, o.last_seen_at, o.review_after, o.pinned, o.created_at, o.updated_at, o.deleted_at, o.superseded_by_sync_id`, ftsQuery, shortTerms, rawQuery, opts, limit)
 }
 
 func buildSearchPreviewFTSQuery(ftsQuery string, shortTerms []string, opts SearchOptions, limit int) (string, []any) {
-	return buildSearchFTSQueryWithColumns(`o.id, ifnull(o.sync_id, '') as sync_id, o.type, o.title,
-	       substr(o.content, 1, 300) as preview, length(o.content) > 300 as truncated,
-	       o.project, o.topic_key, o.scope, o.org, o.review_after, o.pinned, o.created_at`, ftsQuery, shortTerms, opts, limit)
+	return buildSearchPreviewFTSQueryForQuery(ftsQuery, shortTerms, "", opts, limit)
 }
 
-func buildSearchFTSQueryWithColumns(columns, ftsQuery string, shortTerms []string, opts SearchOptions, limit int) (string, []any) {
-	rawRank := fmt.Sprintf(
+func buildSearchPreviewFTSQueryForQuery(ftsQuery string, shortTerms []string, rawQuery string, opts SearchOptions, limit int) (string, []any) {
+	return buildSearchFTSQueryWithColumns(`o.id, ifnull(o.sync_id, '') as sync_id, o.type, o.title,
+	       substr(o.content, 1, 300) as preview, length(o.content) > 300 as truncated,
+	       o.project, o.topic_key, o.scope, o.org, o.review_after, o.pinned, o.created_at`, ftsQuery, shortTerms, rawQuery, opts, limit)
+}
+
+var (
+	searchFTSRawRank = fmt.Sprintf(
 		"bm25(observations_fts, %.1f, %.1f, 0.0, 0.0, 0.0, %.1f)",
 		searchFTSTitleWeight,
 		searchFTSContentWeight,
 		searchFTSTopicKeyWeight,
 	)
-	compositeRank := fmt.Sprintf(`
+	searchFTSCompositeRankBase = fmt.Sprintf(`
 		%s * (
 			1.0 +
 			CASE WHEN o.pinned THEN %.2f ELSE 0.0 END +
 			%.2f * (1.0 / (1.0 + MAX(0.0, julianday('now') - COALESCE(julianday(o.last_seen_at), julianday(o.updated_at), julianday(o.created_at), julianday('now'))) / %.1f)) +
 			%.2f * ((MAX(0, COALESCE(o.revision_count, 0)) + MAX(0, COALESCE(o.duplicate_count, 0))) / (MAX(0, COALESCE(o.revision_count, 0)) + MAX(0, COALESCE(o.duplicate_count, 0)) + %.1f))
 		)`,
-		rawRank,
+		searchFTSRawRank,
 		searchPinnedBoost,
 		searchRecencyBoost,
 		searchRecencyHalfScoreDays,
 		searchStabilityBoost,
 		searchStabilityDiminishingScale,
 	)
+	searchFTSCompositeRankExactTitle = searchFTSCompositeRankBase + fmt.Sprintf(
+		" *\n\t\t(1.0 + CASE WHEN TRIM(o.title) = ? COLLATE NOCASE THEN %.2f ELSE 0.0 END)",
+		searchExactTitleBoost,
+	)
+	searchFTSCompositeRankPhraseTitle = searchFTSCompositeRankBase + fmt.Sprintf(
+		" *\n\t\t(1.0 + CASE WHEN TRIM(o.title) = ? COLLATE NOCASE THEN %.2f WHEN o.title LIKE ? ESCAPE '\\' THEN %.2f ELSE 0.0 END)",
+		searchExactTitleBoost,
+		searchPhraseTitleBoost,
+	)
+)
+
+func normalizeTitleBoostQuery(query string) (string, int) {
+	if !strings.ContainsAny(query, " \t\n\r") {
+		return "", 0
+	}
+	trimmed := strings.TrimSpace(strings.Trim(strings.TrimSpace(query), `"`))
+	if !strings.ContainsAny(trimmed, "\t\n\r") && !strings.Contains(trimmed, "  ") {
+		spaces := strings.Count(trimmed, " ")
+		if spaces == 0 || utf8.RuneCountInString(trimmed) < 3 {
+			return "", 0
+		}
+		return trimmed, spaces
+	}
+	fields := strings.Fields(trimmed)
+	if len(fields) < 2 {
+		return "", 0
+	}
+	norm := strings.Join(fields, " ")
+	if utf8.RuneCountInString(norm) < 3 {
+		return "", 0
+	}
+	return norm, len(fields) - 1
+}
+
+func buildSearchFTSQueryWithColumns(columns, ftsQuery string, shortTerms []string, rawQuery string, opts SearchOptions, limit int) (string, []any) {
+	normTitle, wordSpaces := normalizeTitleBoostQuery(rawQuery)
+	compositeRank := searchFTSCompositeRankBase
+	usePhraseTitleBoost := wordSpaces >= 2
+	if normTitle != "" {
+		if usePhraseTitleBoost {
+			compositeRank = searchFTSCompositeRankPhraseTitle
+		} else {
+			compositeRank = searchFTSCompositeRankExactTitle
+		}
+	}
 	sqlQ := `
 		SELECT ` + columns + `,
-		       ` + rawRank + ` AS rank
+		       ` + searchFTSRawRank + ` AS rank
 		FROM observations_fts fts
 		CROSS JOIN observations o ON o.id = fts.rowid
 		WHERE observations_fts MATCH ? AND o.deleted_at IS NULL
 	`
-	args := []any{ftsQuery}
+	args := make([]any, 1, 8)
+	args[0] = ftsQuery
 
 	if len(shortTerms) > 0 {
 		groups, groupArgs := searchLIKETermGroups(shortTerms)
@@ -6660,6 +6750,13 @@ func buildSearchFTSQueryWithColumns(columns, ftsQuery string, shortTerms []strin
 		args = append(args, opts.Org)
 	}
 
+	if normTitle != "" {
+		if usePhraseTitleBoost {
+			args = append(args, normTitle, "%"+escapeLIKE(normTitle)+"%")
+		} else {
+			args = append(args, normTitle)
+		}
+	}
 	sqlQ += " ORDER BY " + compositeRank + " ASC, COALESCE(NULLIF(o.sync_id, ''), printf('%020d', o.id)) ASC, o.id ASC LIMIT ?"
 	return sqlQ, append(args, limit)
 }
@@ -6871,19 +6968,23 @@ func buildSearchLIKEQueryWithColumns(columns string, terms []string, opts Search
 	return sqlQ, append(args, limit)
 }
 
-func buildPromptLIKEQuery(query, project string, limit int) (string, []any) {
+func buildPromptLIKEQueryWithMode(terms []string, project string, limit int, matchMode string) (string, []any) {
 	sqlQ := `
 		SELECT p.id, ifnull(p.sync_id, '') as sync_id, p.session_id, p.content, ifnull(p.project, '') as project, p.created_at
 		FROM user_prompts p
 		WHERE `
 	args := []any{}
-	termGroups := make([]string, 0)
-	for _, term := range searchTerms(query) {
+	termGroups := make([]string, 0, len(terms))
+	for _, term := range terms {
 		termGroups = append(termGroups, `(p.content LIKE ? ESCAPE '\' OR p.project LIKE ? ESCAPE '\')`)
 		pattern := "%" + escapeLIKE(term) + "%"
 		args = append(args, pattern, pattern)
 	}
-	sqlQ += "(" + strings.Join(termGroups, " AND ") + ")"
+	joiner := " AND "
+	if matchMode == "any" {
+		joiner = " OR "
+	}
+	sqlQ += "(" + strings.Join(termGroups, joiner) + ")"
 	if project != "" {
 		sqlQ += " AND p.project = ?"
 		args = append(args, project)
