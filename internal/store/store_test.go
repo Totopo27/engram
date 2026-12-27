@@ -20231,17 +20231,26 @@ func TestFormatContextWithOptions(t *testing.T) {
 		if strings.Contains(got, "Lorem ipsum") {
 			t.Fatalf("Compact should drop body previews, got:\n%s", got)
 		}
-		if !strings.Contains(got, "- [decision] **obs-4**\n") {
-			t.Fatalf("Compact should keep observation titles bullet-only, got:\n%s", got)
+		if !strings.Contains(got, "- [decision] **obs-4** (#") {
+			t.Fatalf("Compact should keep observation titles with (#id), got:\n%s", got)
 		}
-		if !strings.Contains(got, "- [architecture] **pin-3**\n") {
-			t.Fatalf("Compact should keep pinned titles bullet-only, got:\n%s", got)
+		if !strings.Contains(got, "- [architecture] **pin-3** (#") {
+			t.Fatalf("Compact should keep pinned titles with (#id), got:\n%s", got)
 		}
 		if !strings.Contains(got, "prompt body ") {
 			t.Fatalf("Compact must not affect prompt bullets, got:\n%s", got)
 		}
 		if len(got) >= len(legacyCtx) {
 			t.Fatalf("Compact output (%d) should be smaller than legacy output (%d)", len(got), len(legacyCtx))
+		}
+	})
+
+	t.Run("non-compact bullets include (#id) before preview", func(t *testing.T) {
+		if !strings.Contains(legacyCtx, "- [decision] **obs-4** (#") || !strings.Contains(legacyCtx, "): ## Goal") {
+			t.Fatalf("non-compact observation bullet should include (#id) before preview, got:\n%s", legacyCtx)
+		}
+		if !strings.Contains(legacyCtx, "- [architecture] **pin-3** (#") || !strings.Contains(legacyCtx, "): Pinned body 3") {
+			t.Fatalf("non-compact pinned bullet should include (#id) before preview, got:\n%s", legacyCtx)
 		}
 	})
 }

@@ -277,8 +277,8 @@ func TestMemContextBudgetCompactParam(t *testing.T) {
 	if len(lines) == 0 {
 		t.Fatalf("pinned section empty under compact rendering")
 	}
-	if lines[0] != "- [note] **pinned-119**" {
-		t.Fatalf("compact pinned bullet = %q, want %q", lines[0], "- [note] **pinned-119**")
+	if !strings.HasPrefix(lines[0], "- [note] **pinned-119** (#") || strings.Contains(lines[0], ": ") {
+		t.Fatalf("compact pinned bullet = %q, want prefix %q with (#id) and no preview", lines[0], "- [note] **pinned-119** (#")
 	}
 }
 
