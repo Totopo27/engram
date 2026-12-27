@@ -10,7 +10,6 @@ import (
 	"strings"
 	"sync"
 	"testing"
-	"time"
 )
 
 func TestP3_ProvenanceValidationMatrix_AllEnumAndAdversarialValues(t *testing.T) {
