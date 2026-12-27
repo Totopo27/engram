@@ -8,7 +8,6 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
-	"slices"
 	"sort"
 	"strings"
 	"testing"
@@ -54,9 +53,15 @@ func TestMigrateCopyV340Admission(t *testing.T) {
 // Assert the exact additive column delta before comparing every historical row.
 func copyV340OriginalColumns(t *testing.T, state map[string]string) {
 	t.Helper()
-	for table, added := range map[string][]string{
-		"observations":           {"org", "superseded_by_sync_id"},
-		"sync_delete_tombstones": {"superseded_by_sync_id"},
+	for table, added := range map[string]map[string]string{
+		"observations": {
+			"org":                   "null",
+			"superseded_by_sync_id": "null",
+			"provenance":            `"unknown"`,
+		},
+		"sync_delete_tombstones": {
+			"superseded_by_sync_id": "null",
+		},
 	} {
 		var record struct{ Columns, Rows []string }
 		if err := json.Unmarshal([]byte(state[table]), &record); err != nil {
@@ -64,7 +69,8 @@ func copyV340OriginalColumns(t *testing.T, state map[string]string) {
 		}
 		removed := 0
 		for i := len(record.Columns) - 1; i >= 0; i-- {
-			if !slices.Contains(added, record.Columns[i]) {
+			wantVal, ok := added[record.Columns[i]]
+			if !ok {
 				continue
 			}
 			for j, row := range record.Rows {
@@ -72,8 +78,8 @@ func copyV340OriginalColumns(t *testing.T, state map[string]string) {
 				if err := json.Unmarshal([]byte(row), &values); err != nil {
 					t.Fatal(err)
 				}
-				if i >= len(values) || string(values[i]) != "null" {
-					t.Fatalf("%s.%s must be added as NULL: %s", table, record.Columns[i], row)
+				if i >= len(values) || string(values[i]) != wantVal {
+					t.Fatalf("%s.%s must be added as %s: %s", table, record.Columns[i], wantVal, row)
 				}
 				values = append(values[:i], values[i+1:]...)
 				encoded, err := json.Marshal(values)
