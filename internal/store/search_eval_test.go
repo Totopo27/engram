@@ -232,9 +232,14 @@ func computeNDCGAtK(results []SearchPreviewResult, byID map[int64]evalCorpusDoc,
 	}
 	limit := min(k, len(results))
 	dcg := 0.0
+	seen := make(map[string]bool, limit)
 	for i := range limit {
 		doc := byID[results[i].ID]
+		if seen[doc.DocID] {
+			continue
+		}
 		if grade := rel[doc.DocID]; grade > 0 {
+			seen[doc.DocID] = true
 			dcg += (math.Pow(2, float64(grade)) - 1) / math.Log2(float64(i+2))
 		}
 	}
