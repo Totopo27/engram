@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -71,16 +72,16 @@ func TestP5_CLIEmbeddingsBackfill_AdversarialFlagsAndEndToEnd(t *testing.T) {
 		if err := s.CreateSession("p5-cli-b", "beta", "/tmp/beta"); err != nil {
 			t.Fatal(err)
 		}
-		for range 3 {
+		for i := range 3 {
 			if _, err := s.AddObservation(store.AddObservationParams{
-				SessionID: "p5-cli-a", Type: "decision", Title: "Alpha note", Content: "Alpha content.", Project: "alpha", Scope: "project",
+				SessionID: "p5-cli-a", Type: "decision", Title: fmt.Sprintf("Alpha note %d", i+1), Content: fmt.Sprintf("Alpha content %d.", i+1), Project: "alpha", Scope: "project",
 			}); err != nil {
 				t.Fatal(err)
 			}
 		}
-		for range 2 {
+		for i := range 2 {
 			if _, err := s.AddObservation(store.AddObservationParams{
-				SessionID: "p5-cli-b", Type: "decision", Title: "Beta note", Content: "Beta content.", Project: "beta", Scope: "project",
+				SessionID: "p5-cli-b", Type: "decision", Title: fmt.Sprintf("Beta note %d", i+1), Content: fmt.Sprintf("Beta content %d.", i+1), Project: "beta", Scope: "project",
 			}); err != nil {
 				t.Fatal(err)
 			}
