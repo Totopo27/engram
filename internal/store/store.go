@@ -32,6 +32,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"github.com/Gentleman-Programming/engram/v3/internal/embed"
 	projectpkg "github.com/Gentleman-Programming/engram/v3/internal/project"
 	"github.com/Gentleman-Programming/engram/v3/internal/timeutil"
 	sqlite "modernc.org/sqlite"
@@ -938,6 +939,11 @@ type Store struct {
 	generation              *databaseGeneration
 	hooks                   storeHooks
 	readinessDB             *sql.DB
+
+	embedderMu    sync.RWMutex
+	embedder      embed.Embedder
+	vectorCacheMu sync.Mutex
+	vectorCache   *vectorScanCache
 
 	repairMu        sync.Mutex
 	repairDone      bool
@@ -4785,6 +4791,10 @@ func (s *Store) addPreparedObservation(p AddObservationParams, title, content st
 				if err := s.captureObservationVersionTx(tx, prev); err != nil {
 					return err
 				}
+				clearEmbeddingSQL := ""
+				if prev.Title != title || prev.Content != content {
+					clearEmbeddingSQL = ",\n\t\t\t\t\t     embedding = NULL,\n\t\t\t\t\t     embedding_model = NULL,\n\t\t\t\t\t     embedding_created_at = NULL"
+				}
 				if _, err := s.execHook(tx,
 					`UPDATE observations
 					 SET session_id = ?,
@@ -4797,7 +4807,7 @@ func (s *Store) addPreparedObservation(p AddObservationParams, title, content st
 					     normalized_hash = ?,
 					     revision_count = revision_count + 1,
 					     last_seen_at = datetime('now'),
-					     updated_at = ?
+					     updated_at = ?`+clearEmbeddingSQL+`
 					 WHERE id = ?`,
 					p.SessionID,
 					p.Type,
@@ -5888,10 +5898,12 @@ func (s *Store) updateObservationTx(tx *sql.Tx, id int64, p UpdateObservationPar
 	// Capture the pre-update state when the user-visible content (title or
 	// body) actually changes (#184). Metadata-only updates (type, scope,
 	// topic_key) do not create a version entry.
+	clearEmbeddingSQL := ""
 	if title != obs.Title || content != obs.Content {
 		if err := s.captureObservationVersionTx(tx, obs); err != nil {
 			return nil, err
 		}
+		clearEmbeddingSQL = ",\n\t\t     embedding = NULL,\n\t\t     embedding_model = NULL,\n\t\t     embedding_created_at = NULL"
 	}
 
 	if _, err := s.execHook(tx,
@@ -5904,7 +5916,7 @@ func (s *Store) updateObservationTx(tx *sql.Tx, id int64, p UpdateObservationPar
 		     topic_key = ?,
 		     normalized_hash = ?,
 		     revision_count = revision_count + 1,
-		     updated_at = ?
+		     updated_at = ?`+clearEmbeddingSQL+`
 		 WHERE id = ? AND deleted_at IS NULL`,
 		typ,
 		title,

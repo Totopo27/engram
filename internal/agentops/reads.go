@@ -19,6 +19,17 @@ func SearchPreviews(ctx context.Context, s *store.Store, query string, opts stor
 	return hits, relations, err
 }
 
+// SearchHybridPreviews loads bounded hybrid (FTS5 + exact cosine RRF) hits,
+// explicit execution/fallback metadata, and relation annotations under one context.
+func SearchHybridPreviews(ctx context.Context, s *store.Store, query string, opts store.SearchOptions) ([]store.SearchPreviewResult, store.SearchMeta, map[string]store.ObservationRelations, error) {
+	hits, meta, err := s.SearchHybridPreviewsContext(ctx, query, opts)
+	if err != nil {
+		return nil, store.SearchMeta{}, nil, err
+	}
+	relations, err := s.SearchPreviewRelationsContext(ctx, hits)
+	return hits, meta, relations, err
+}
+
 // SearchSummary is the result count shared by MCP and compact HTTP. Unless every
 // term was required, hits are no proof that the topic exists, and it says so.
 func SearchSummary(count int, matchMode string) string {

@@ -1,0 +1,129 @@
+package main
+
+import (
+	"bytes"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync/atomic"
+	"testing"
+
+	"github.com/Gentleman-Programming/engram/v3/internal/embed"
+	"github.com/Gentleman-Programming/engram/v3/internal/store"
+)
+
+func TestRunEmbeddingsCommand_HelpAndValidation(t *testing.T) {
+	var stdout, stderr bytes.Buffer
+	if err := runEmbeddingsCommand(store.Config{}, []string{"--help"}, &stdout, &stderr); err != nil {
+		t.Fatalf("help failed: %v", err)
+	}
+	if !strings.Contains(stdout.String(), "engram embeddings backfill") {
+		t.Fatalf("unexpected help text: %q", stdout.String())
+	}
+
+	cases := [][]string{
+		{"unknown"},
+		{"backfill", "--batch-size"},
+		{"backfill", "--batch-size", "0"},
+		{"backfill", "--batch-size=-5"},
+		{"backfill", "--batch-size=abc"},
+		{"backfill", "--project", "alpha", "--all"},
+		{"backfill", "--unknown-flag"},
+	}
+	for _, args := range cases {
+		if err := runEmbeddingsCommand(store.Config{}, args, &stdout, &stderr); err == nil {
+			t.Errorf("expected error for args %v, got nil", args)
+		}
+	}
+
+	t.Setenv("ENGRAM_EMBEDDING_URL", "")
+	t.Setenv("ENGRAM_EMBEDDING_MODEL", "")
+	if err := runEmbeddingsCommand(store.FallbackConfig(t.TempDir()), []string{"backfill", "--all"}, &stdout, &stderr); err == nil {
+		t.Fatal("expected missing env error")
+	} else if !strings.Contains(err.Error(), "ENGRAM_EMBEDDING_URL") {
+		t.Fatalf("unexpected error: %v", err)
+	}
+}
+
+func TestRunEmbeddingsCommand_BackfillIdempotent(t *testing.T) {
+	var calls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		var req struct {
+			Model string   `json:"model"`
+			Input []string `json:"input"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			t.Errorf("decode request: %v", err)
+		}
+		type item struct {
+			Index     int       `json:"index"`
+			Embedding []float64 `json:"embedding"`
+		}
+		data := make([]item, len(req.Input))
+		for i := range req.Input {
+			data[i] = item{Index: i, Embedding: []float64{1, 0, 0, 0}}
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"model": "cli-test-model",
+			"data":  data,
+		})
+	}))
+	defer srv.Close()
+
+	dir := t.TempDir()
+	cfg := store.FallbackConfig(dir)
+	s, err := store.New(cfg)
+	if err != nil {
+		t.Fatalf("store.New: %v", err)
+	}
+	if err := s.CreateSession("s1", "proj-a", dir); err != nil {
+		t.Fatalf("CreateSession: %v", err)
+	}
+	for _, title := range []string{"alpha", "beta", "gamma"} {
+		if _, err := s.AddObservation(store.AddObservationParams{
+			SessionID: "s1",
+			Type:      "pattern",
+			Title:     title,
+			Content:   "content for " + title,
+			Project:   "proj-a",
+			Scope:     "project",
+		}); err != nil {
+			t.Fatalf("AddObservation: %v", err)
+		}
+	}
+	_ = s.Close()
+
+	prev := newEmbedderFromEnv
+	newEmbedderFromEnv = func() (embed.Embedder, bool) {
+		return embed.NewHTTPClient(embed.Config{
+			URL:   srv.URL,
+			Model: "cli-test-model",
+		}), true
+	}
+	defer func() { newEmbedderFromEnv = prev }()
+
+	var stdout, stderr bytes.Buffer
+	if err := runEmbeddingsCommand(cfg, []string{"backfill", "--project", "proj-a", "--batch-size", "2"}, &stdout, &stderr); err != nil {
+		t.Fatalf("first backfill: %v", err)
+	}
+	if !strings.Contains(stdout.String(), "scanned=3 embedded=3 skipped=0") {
+		t.Fatalf("unexpected first backfill output: %q", stdout.String())
+	}
+	if calls.Load() != 2 {
+		t.Fatalf("HTTP calls = %d, want 2 (batch size 2 for 3 rows)", calls.Load())
+	}
+
+	stdout.Reset()
+	if err := runEmbeddingsCommand(cfg, []string{"backfill", "--project", "proj-a", "--batch-size", "2"}, &stdout, &stderr); err != nil {
+		t.Fatalf("second backfill: %v", err)
+	}
+	if !strings.Contains(stdout.String(), "scanned=0 embedded=0 skipped=3") {
+		t.Fatalf("unexpected second backfill output: %q", stdout.String())
+	}
+	if calls.Load() != 2 {
+		t.Fatalf("expected 0 extra HTTP calls on idempotent rerun, got total %d", calls.Load())
+	}
+}
