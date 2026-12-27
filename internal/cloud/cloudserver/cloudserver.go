@@ -835,17 +835,23 @@ func (s *CloudServer) handlePushChunk(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !s.secretScanDisabled {
+		rawFindings, scanErr := secrets.ScanJSON(r.Context(), s.secretScanner, req.Data)
+		if scanErr != nil {
+			writeActionableError(w, http.StatusServiceUnavailable, constants.UpgradeErrorClassBlocked, "secret_scanner_unavailable", "secret scanner unavailable")
+			return
+		}
 		findings, scanErr := secrets.ScanJSON(r.Context(), s.secretScanner, normalizedData)
 		if scanErr != nil {
 			writeActionableError(w, http.StatusServiceUnavailable, constants.UpgradeErrorClassBlocked, "secret_scanner_unavailable", "secret scanner unavailable")
 			return
 		}
-		if len(findings) > 0 {
+		allFindings := append(rawFindings, findings...)
+		if len(allFindings) > 0 {
 			contributor := strings.TrimSpace(req.CreatedBy)
 			if contributor == "" {
 				contributor = "unknown"
 			}
-			s.writeSecretRejection(w, r, contributor, project, cloudstore.AuditActionChunkPush, 1, secrets.DetectorNames(findings))
+			s.writeSecretRejection(w, r, contributor, project, cloudstore.AuditActionChunkPush, 1, secrets.DetectorNames(allFindings))
 			return
 		}
 	}

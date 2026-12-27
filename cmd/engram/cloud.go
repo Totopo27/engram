@@ -243,14 +243,26 @@ func backfillAllowedProjectMutationChunks(ctx context.Context, cs *cloudstore.Cl
 }
 
 var runUpgradeBootstrap = func(s *store.Store, project string, cc *cloudconfig.Config) (*engramsync.UpgradeBootstrapResult, error) {
+	scanner, err := secrets.ScannerFromEnv()
+	if err != nil {
+		return nil, fmt.Errorf("cloud upgrade bootstrap secret scanner: %w", err)
+	}
 	transport, err := remote.NewRemoteTransport(cc.ServerURL, cc.Token, project)
 	if err != nil {
 		return nil, err
 	}
-	return engramsync.BootstrapProject(s, transport, engramsync.UpgradeBootstrapOptions{Project: project, CreatedBy: "engram-cloud-upgrade"})
+	return engramsync.BootstrapProject(s, transport, engramsync.UpgradeBootstrapOptions{
+		Project:       project,
+		CreatedBy:     "engram-cloud-upgrade",
+		SecretScanner: scanner,
+	})
 }
 
 var runUpgradeRemirror = func(s *store.Store, project string, cc *cloudconfig.Config) (*engramsync.SyncResult, error) {
+	scanner, err := secrets.ScannerFromEnv()
+	if err != nil {
+		return nil, fmt.Errorf("cloud upgrade remirror secret scanner: %w", err)
+	}
 	transport, err := remote.NewRemoteTransport(cc.ServerURL, cc.Token, project)
 	if err != nil {
 		return nil, err
@@ -258,7 +270,7 @@ var runUpgradeRemirror = func(s *store.Store, project string, cc *cloudconfig.Co
 	if err := s.RemirrorProject(project); err != nil {
 		return nil, err
 	}
-	return engramsync.NewCloudWithTransport(s, transport, project).Export("engram-cloud-remirror", project)
+	return engramsync.NewCloudWithTransport(s, transport, project).WithSecretScanner(scanner).Export("engram-cloud-remirror", project)
 }
 
 func cmdCloud(cfg store.Config) {

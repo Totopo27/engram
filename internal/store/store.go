@@ -9050,7 +9050,7 @@ func isActivelyDegradedState(state *SyncState, now time.Time) bool {
 	}
 	reasonCode := strings.TrimSpace(derefString(state.ReasonCode))
 	switch reasonCode {
-	case "blocked_unenrolled", "paused", "auth_required", "policy_forbidden", "cloud_config_error":
+	case "blocked_unenrolled", "paused", "auth_required", "policy_forbidden", "cloud_config_error", secretEgressBlockedReason:
 		return true
 	}
 	if state.BackoffUntil != nil {

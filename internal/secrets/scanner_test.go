@@ -54,6 +54,23 @@ func TestBuiltinScanner_DetectorsAndFalsePositives(t *testing.T) {
 			wantDets: []string{"aws_access_key"},
 			wantEnc:  EncodingEncoded,
 		},
+		{
+			name:     "standalone_28char_base64_aws_key",
+			input:    "blob=" + base64.StdEncoding.EncodeToString([]byte(testAWSAccessKey())),
+			wantDets: []string{"aws_access_key"},
+			wantEnc:  EncodingEncoded,
+		},
+		{
+			name:     "db_password_containing_example_or_dummy_not_skipped",
+			input:    "postgres://appuser:prod_example_dummy_99@db.internal:5432/engram",
+			wantDets: []string{"database_uri"},
+			wantEnc:  EncodingPlain,
+		},
+		{
+			name:     "all_repeated_token_body_is_placeholder",
+			input:    "ghp_" + strings.Repeat("x", 36),
+			wantDets: nil,
+		},
 	}
 
 	for _, tc := range cases {

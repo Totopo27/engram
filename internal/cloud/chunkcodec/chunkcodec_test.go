@@ -325,3 +325,33 @@ func TestCanonicalizeForProjectAcceptsSessionDeleteMutation(t *testing.T) {
 		t.Fatalf("expected canonical session delete payload without directory, got %#v", payload)
 	}
 }
+
+func TestCanonicalizeMutationStripsObservationAndPromptDeleteContent(t *testing.T) {
+	obsMut, err := CanonicalizeMutationForProject(store.SyncMutation{
+		Entity:    store.SyncEntityObservation,
+		EntityKey: "obs-del-1",
+		Op:        store.SyncOpDelete,
+		Payload:   `{"sync_id":"obs-del-1","session_id":"s-1","type":"config","title":"secret title","content":"secret body","tool_name":"aws","topic_key":"creds","scope":"project"}`,
+	}, "proj-a")
+	if err != nil {
+		t.Fatalf("CanonicalizeMutationForProject obs delete: %v", err)
+	}
+	for _, forbidden := range []string{"secret title", "secret body", `"tool_name":"aws"`, `"topic_key":"creds"`} {
+		if strings.Contains(obsMut.Payload, forbidden) {
+			t.Fatalf("observation delete payload retained %s: %s", forbidden, obsMut.Payload)
+		}
+	}
+
+	promptMut, err := CanonicalizeMutationForProject(store.SyncMutation{
+		Entity:    store.SyncEntityPrompt,
+		EntityKey: "p-del-1",
+		Op:        store.SyncOpDelete,
+		Payload:   `{"sync_id":"p-del-1","session_id":"s-1","content":"secret prompt"}`,
+	}, "proj-a")
+	if err != nil {
+		t.Fatalf("CanonicalizeMutationForProject prompt delete: %v", err)
+	}
+	if strings.Contains(promptMut.Payload, "secret prompt") {
+		t.Fatalf("prompt delete payload retained content: %s", promptMut.Payload)
+	}
+}

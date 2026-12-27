@@ -62,7 +62,7 @@ type detectorRule struct {
 }
 
 var (
-	base64CandidateRe = regexp.MustCompile(`[A-Za-z0-9+/_-]{32,}={0,2}`)
+	base64CandidateRe = regexp.MustCompile(`[A-Za-z0-9+/_-]{24,}={0,2}`)
 
 	builtinRules = []detectorRule{
 		{
@@ -114,17 +114,38 @@ var (
 		},
 	}
 
-	placeholderSubstrings = []string{
-		"[redacted",
-		"example",
-		"changeme",
-		"placeholder",
-		"dummy",
-		"xxxx",
-		"00000000",
-		"11111111",
-		"test_token",
-		"fake_",
+	placeholderExact = map[string]struct{}{
+		"akiaiosfodnn7example": {},
+		"akiaexample123456789": {},
+		"changeme":             {},
+		"changeme123":          {},
+		"placeholder":          {},
+		"your_api_key":         {},
+		"your-api-key":         {},
+		"dummy":                {},
+		"example":              {},
+	}
+
+	placeholderPrefixes = []string{
+		"github_pat_",
+		"sk-ant-api03-",
+		"sk-ant-",
+		"sk-proj-",
+		"sk_live_",
+		"rk_live_",
+		"ghp_",
+		"gho_",
+		"ghu_",
+		"ghs_",
+		"ghr_",
+		"xoxb-",
+		"xoxa-",
+		"xoxp-",
+		"xoxr-",
+		"xoxs-",
+		"akia",
+		"asia",
+		"sk-",
 	}
 
 	base64Encodings = []*base64.Encoding{
@@ -246,13 +267,34 @@ func overlapsDetector(start, end int, detector string, findings []Finding) bool 
 }
 
 func isPlaceholder(val string) bool {
-	lower := strings.ToLower(val)
-	for _, p := range placeholderSubstrings {
-		if strings.Contains(lower, p) {
-			return true
+	lower := strings.ToLower(strings.TrimSpace(val))
+	if lower == "" {
+		return true
+	}
+	if strings.HasPrefix(lower, "[redacted:") && strings.HasSuffix(lower, "]") {
+		return true
+	}
+	if _, ok := placeholderExact[lower]; ok {
+		return true
+	}
+	body := lower
+	for _, prefix := range placeholderPrefixes {
+		if strings.HasPrefix(body, prefix) {
+			body = strings.TrimPrefix(body, prefix)
+			break
 		}
 	}
-	return false
+	return len(body) >= 4 && isAllSameByte(body)
+}
+
+func isAllSameByte(s string) bool {
+	first := s[0]
+	for i := 1; i < len(s); i++ {
+		if s[i] != first {
+			return false
+		}
+	}
+	return true
 }
 
 func isHighEntropyBearerToken(tok string) bool {

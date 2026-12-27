@@ -217,8 +217,9 @@ type Syncer struct {
 }
 
 type UpgradeBootstrapOptions struct {
-	Project   string
-	CreatedBy string
+	Project       string
+	CreatedBy     string
+	SecretScanner secrets.Scanner
 }
 
 type UpgradeBootstrapResult struct {
@@ -370,6 +371,9 @@ func BootstrapProject(s *store.Store, transport Transport, opts UpgradeBootstrap
 	}
 
 	sy := NewCloudWithTransport(s, transport, project)
+	if opts.SecretScanner != nil {
+		sy.WithSecretScanner(opts.SecretScanner)
+	}
 	enrolled, err := s.IsProjectEnrolled(project)
 	if err != nil {
 		return nil, fmt.Errorf("bootstrap enrollment verify: %w", err)

@@ -9,6 +9,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/Gentleman-Programming/engram/v3/internal/cloudconfig"
 	"github.com/Gentleman-Programming/engram/v3/internal/store"
 	engramsync "github.com/Gentleman-Programming/engram/v3/internal/sync"
 )
@@ -200,5 +201,17 @@ func TestCmdSync_SecretEgressExitCodeAndWarning(t *testing.T) {
 	}
 	if !strings.Contains(errOut, "held back") || !strings.Contains(errOut, "github_token") || !strings.Contains(errOut, "engram scrub") {
 		t.Fatalf("expected partial hold warning in stderr, got %q", errOut)
+	}
+}
+
+func TestUpgradePaths_InvalidSecretScannerFailsClosed(t *testing.T) {
+	t.Setenv("ENGRAM_SECRET_SCANNER", "nonexistent-scanner")
+	cc := &cloudconfig.Config{ServerURL: "https://example.invalid", Token: "tok"}
+
+	if _, err := runUpgradeBootstrap(nil, "proj-a", cc); err == nil {
+		t.Fatal("expected runUpgradeBootstrap to fail closed on invalid ENGRAM_SECRET_SCANNER")
+	}
+	if _, err := runUpgradeRemirror(nil, "proj-a", cc); err == nil {
+		t.Fatal("expected runUpgradeRemirror to fail closed on invalid ENGRAM_SECRET_SCANNER")
 	}
 }

@@ -247,10 +247,15 @@ func (s *CloudServer) handleMutationPush(w http.ResponseWriter, r *http.Request)
 
 	if !s.secretScanDisabled {
 		var allFindings []secrets.Finding
-		for _, entry := range normalizedEntries {
-			if strings.TrimSpace(entry.Op) == "delete" {
-				continue
+		for _, rawEntry := range req.Entries {
+			findings, scanErr := secrets.ScanJSON(r.Context(), s.secretScanner, rawEntry.Payload)
+			if scanErr != nil {
+				writeActionableError(w, http.StatusServiceUnavailable, constants.UpgradeErrorClassBlocked, "secret_scanner_unavailable", "secret scanner unavailable")
+				return
 			}
+			allFindings = append(allFindings, findings...)
+		}
+		for _, entry := range normalizedEntries {
 			findings, scanErr := secrets.ScanJSON(r.Context(), s.secretScanner, entry.Payload)
 			if scanErr != nil {
 				writeActionableError(w, http.StatusServiceUnavailable, constants.UpgradeErrorClassBlocked, "secret_scanner_unavailable", "secret scanner unavailable")

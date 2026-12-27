@@ -74,4 +74,31 @@ func TestAutosync_SecretEgressGate(t *testing.T) {
 			t.Fatalf("scanner error must not be treated as safeOutboundBlock")
 		}
 	})
+
+	t.Run("dirty_session_cascades_to_obs_and_relation_and_scans_delete_op", func(t *testing.T) {
+		ls := newFakeLocalStore()
+		ls.mutations = []store.SyncMutation{
+			{Seq: 1, Project: "proj-a", Entity: store.SyncEntitySession, EntityKey: "s-dirty", Op: store.SyncOpUpsert, Payload: `{"id":"s-dirty","project":"proj-a","summary":"key=` + secret + `"}`},
+			{Seq: 2, Project: "proj-a", Entity: store.SyncEntityObservation, EntityKey: "obs-child", Op: store.SyncOpUpsert, Payload: `{"sync_id":"obs-child","session_id":"s-dirty","project":"proj-a","content":"clean child"}`},
+			{Seq: 3, Project: "proj-a", Entity: store.SyncEntityRelation, EntityKey: "rel-child", Op: store.SyncOpUpsert, Payload: `{"sync_id":"rel-child","source_id":" obs-child ","target_id":"obs-clean","project":"proj-a"}`},
+			{Seq: 4, Project: "proj-a", Entity: store.SyncEntityObservation, EntityKey: "obs-del-dirty", Op: store.SyncOpDelete, Payload: `{"sync_id":"obs-del-dirty","project":"proj-a","content":"key=` + secret + `"}`},
+			{Seq: 5, Project: "proj-a", Entity: store.SyncEntityObservation, EntityKey: "obs-clean", Op: store.SyncOpUpsert, Payload: `{"sync_id":"obs-clean","session_id":"s-clean","project":"proj-a","content":"safe note"}`},
+		}
+		tr := &fakeCloudTransport{
+			pushResult: &PushMutationsResult{AcceptedSeqs: []int64{5}},
+			pullResult: &PullMutationsResponse{},
+		}
+		mgr := New(ls, tr, DefaultConfig())
+		mgr.cycle(context.Background())
+
+		if len(tr.pushed) != 1 || len(tr.pushed[0]) != 1 || tr.pushed[0][0].EntityKey != "obs-clean" {
+			t.Fatalf("expected only obs-clean pushed, got %+v", tr.pushed)
+		}
+		if len(ls.ackedSeqs) != 1 || ls.ackedSeqs[0] != 5 {
+			t.Fatalf("expected only seq 5 acked, got %v", ls.ackedSeqs)
+		}
+		if ls.blockedReason != constants.ReasonSecretEgressBlocked {
+			t.Fatalf("blockedReason = %q, want %q", ls.blockedReason, constants.ReasonSecretEgressBlocked)
+		}
+	})
 }

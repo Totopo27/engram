@@ -172,3 +172,74 @@ func TestCloudMutationChunks_SecretGateDoesNotAckHeldSeqs(t *testing.T) {
 		t.Fatalf("cloud block error leaked raw secret: %v", err)
 	}
 }
+
+func TestFilterChunkForSecrets_AllFieldsRetroactiveAndCascades(t *testing.T) {
+	ctx := context.Background()
+	aws := syntheticAWSSecret()
+	gh := syntheticGHSecret()
+	scanner := secrets.NewBuiltinScanner()
+
+	t.Run("obs_tool_name_and_topic_key_held_from_both_structs_and_mutations", func(t *testing.T) {
+		tool := "aws-" + aws
+		topic := "topic-" + gh
+		chunk := &ChunkData{
+			Sessions: []store.Session{{ID: "s-1", Project: "proj-a", Directory: "/tmp"}},
+			Observations: []store.Observation{
+				{SyncID: "o-tool", SessionID: "s-1", Type: "config", Title: "clean", Content: "clean", ToolName: &tool},
+				{SyncID: "o-topic", SessionID: "s-1", Type: "config", Title: "clean", Content: "clean", TopicKey: &topic},
+				{SyncID: "o-clean", SessionID: "s-1", Type: "decision", Title: "clean", Content: "clean"},
+			},
+			Mutations: []store.SyncMutation{
+				{Seq: 1, Entity: store.SyncEntityObservation, EntityKey: " o-tool ", Op: store.SyncOpUpsert, Payload: `{"sync_id":"o-tool","session_id":"s-1","content":"clean"}`},
+				{Seq: 2, Entity: store.SyncEntityObservation, EntityKey: "o-topic", Op: store.SyncOpUpsert, Payload: `{"sync_id":"o-topic","session_id":"s-1","content":"clean"}`},
+				{Seq: 3, Entity: store.SyncEntityObservation, EntityKey: "o-clean", Op: store.SyncOpUpsert, Payload: `{"sync_id":"o-clean","session_id":"s-1","content":"clean"}`},
+			},
+		}
+		held, keptSeqs, err := filterChunkForSecrets(ctx, scanner, chunk, []int64{1, 2, 3})
+		if err != nil {
+			t.Fatalf("filterChunkForSecrets: %v", err)
+		}
+		if len(chunk.Observations) != 1 || chunk.Observations[0].SyncID != "o-clean" {
+			t.Fatalf("unexpected kept observations: %+v", chunk.Observations)
+		}
+		if len(chunk.Mutations) != 1 || chunk.Mutations[0].EntityKey != "o-clean" || len(keptSeqs) != 1 || keptSeqs[0] != 3 {
+			t.Fatalf("unexpected kept mutations/seqs: muts=%+v seqs=%v", chunk.Mutations, keptSeqs)
+		}
+		if held.observations != 2 || held.mutations != 2 {
+			t.Fatalf("unexpected held counts: %+v", held)
+		}
+	})
+
+	t.Run("double_encoded_and_padded_keys_cascade_and_mutation_sweeps_typed_struct", func(t *testing.T) {
+		chunk := &ChunkData{
+			Sessions: []store.Session{{ID: "s-mut-dirty", Project: "proj-a", Directory: "/tmp"}},
+			Observations: []store.Observation{
+				{SyncID: "o-child", SessionID: "s-mut-dirty", Type: "decision", Title: "clean", Content: "clean"},
+				{SyncID: "o-clean", SessionID: "s-clean", Type: "decision", Title: "clean", Content: "clean"},
+			},
+			Mutations: []store.SyncMutation{
+				{Seq: 1, Entity: store.SyncEntitySession, EntityKey: "s-mut-dirty", Op: store.SyncOpUpsert, Payload: `{"id":"s-mut-dirty","summary":"` + aws + `"}`},
+				// Double-encoded payload referencing held session s-mut-dirty.
+				{Seq: 2, Entity: store.SyncEntityObservation, EntityKey: "o-child", Op: store.SyncOpUpsert, Payload: `"{\"sync_id\":\"o-child\",\"session_id\":\"s-mut-dirty\",\"content\":\"clean\"}"`},
+				// Relation with padded whitespace around source_id referencing o-child.
+				{Seq: 3, Entity: store.SyncEntityRelation, EntityKey: "r-1", Op: store.SyncOpUpsert, Payload: `{"sync_id":"r-1","source_id":" o-child ","target_id":"o-clean"}`},
+				// Delete op carrying a raw secret must still be held back.
+				{Seq: 4, Entity: store.SyncEntityObservation, EntityKey: "o-del", Op: store.SyncOpDelete, Payload: `{"sync_id":"o-del","content":"` + gh + `"}`},
+				{Seq: 5, Entity: store.SyncEntityObservation, EntityKey: "o-clean", Op: store.SyncOpUpsert, Payload: `{"sync_id":"o-clean","session_id":"s-clean","content":"safe"}`},
+			},
+		}
+		_, keptSeqs, err := filterChunkForSecrets(ctx, scanner, chunk, []int64{1, 2, 3, 4, 5})
+		if err != nil {
+			t.Fatalf("filterChunkForSecrets: %v", err)
+		}
+		if len(chunk.Sessions) != 0 {
+			t.Fatalf("expected s-mut-dirty retroactively dropped, got %+v", chunk.Sessions)
+		}
+		if len(chunk.Observations) != 1 || chunk.Observations[0].SyncID != "o-clean" {
+			t.Fatalf("expected only o-clean observation kept, got %+v", chunk.Observations)
+		}
+		if len(chunk.Mutations) != 1 || chunk.Mutations[0].Seq != 5 || len(keptSeqs) != 1 || keptSeqs[0] != 5 {
+			t.Fatalf("expected only seq 5 kept, muts=%+v seqs=%v", chunk.Mutations, keptSeqs)
+		}
+	})
+}

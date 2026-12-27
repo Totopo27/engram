@@ -90,9 +90,27 @@ func (h secretHoldSummary) toError() *SecretEgressBlockedError {
 	}
 }
 
-// filterChunkForSecrets scans outbound chunk entities and removes any record
-// containing detected secrets (plus dependent records that would orphan FKs).
-// It fails closed if scanner is nil or returns an error.
+func scanEntityJSON(ctx context.Context, scanner secrets.Scanner, entity any) ([]secrets.Finding, error) {
+	raw, err := json.Marshal(entity)
+	if err != nil {
+		return nil, err
+	}
+	return secrets.ScanJSON(ctx, scanner, raw)
+}
+
+func normalizeHeldKey(entity, key string) string {
+	// Session IDs are byte-exact; non-session keys are trimmed like chunkcodec.
+	if entity == store.SyncEntitySession {
+		return key
+	}
+	return strings.TrimSpace(key)
+}
+
+// filterChunkForSecrets scans outbound chunk entities (all JSON-serialized fields,
+// plus every mutation including op=delete) and removes any record containing
+// detected secrets along with dependent records that would orphan FKs.
+// Retroactive sweeps ensure a held mutation also drops its corresponding typed
+// struct and dependents. It fails closed if scanner is nil or returns an error.
 func filterChunkForSecrets(ctx context.Context, scanner secrets.Scanner, chunk *ChunkData, mutationSeqs []int64) (secretHoldSummary, []int64, error) {
 	if scanner == nil {
 		return secretHoldSummary{}, nil, errors.New("secret scanner is nil")
@@ -108,11 +126,7 @@ func filterChunkForSecrets(ctx context.Context, scanner secrets.Scanner, chunk *
 
 	keptSessions := make([]store.Session, 0, len(chunk.Sessions))
 	for _, s := range chunk.Sessions {
-		summary := ""
-		if s.Summary != nil {
-			summary = *s.Summary
-		}
-		findings, err := scanner.Scan(ctx, summary)
+		findings, err := scanEntityJSON(ctx, scanner, s)
 		if err != nil {
 			return secretHoldSummary{}, nil, fmt.Errorf("secret scan session %q: %w", s.ID, err)
 		}
@@ -130,26 +144,23 @@ func filterChunkForSecrets(ctx context.Context, scanner secrets.Scanner, chunk *
 
 	keptObs := make([]store.Observation, 0, len(chunk.Observations))
 	for _, obs := range chunk.Observations {
+		syncID := strings.TrimSpace(obs.SyncID)
 		if heldSessionIDs[obs.SessionID] {
 			held.observations++
-			if obs.SyncID != "" {
-				heldObsSyncIDs[obs.SyncID] = true
+			if syncID != "" {
+				heldObsSyncIDs[syncID] = true
 			}
 			continue
 		}
-		titleFindings, err := scanner.Scan(ctx, obs.Title)
+		findings, err := scanEntityJSON(ctx, scanner, obs)
 		if err != nil {
-			return secretHoldSummary{}, nil, fmt.Errorf("secret scan observation %q title: %w", obs.SyncID, err)
+			return secretHoldSummary{}, nil, fmt.Errorf("secret scan observation %q: %w", syncID, err)
 		}
-		contentFindings, err := scanner.Scan(ctx, obs.Content)
-		if err != nil {
-			return secretHoldSummary{}, nil, fmt.Errorf("secret scan observation %q content: %w", obs.SyncID, err)
-		}
-		if len(titleFindings) > 0 || len(contentFindings) > 0 {
+		if len(findings) > 0 {
 			held.observations++
-			held.record(secrets.DetectorNames(append(titleFindings, contentFindings...)))
-			if obs.SyncID != "" {
-				heldObsSyncIDs[obs.SyncID] = true
+			held.record(secrets.DetectorNames(findings))
+			if syncID != "" {
+				heldObsSyncIDs[syncID] = true
 			}
 			continue
 		}
@@ -161,22 +172,23 @@ func filterChunkForSecrets(ctx context.Context, scanner secrets.Scanner, chunk *
 
 	keptPrompts := make([]store.Prompt, 0, len(chunk.Prompts))
 	for _, p := range chunk.Prompts {
+		syncID := strings.TrimSpace(p.SyncID)
 		if heldSessionIDs[p.SessionID] {
 			held.prompts++
-			if p.SyncID != "" {
-				heldPromptSyncIDs[p.SyncID] = true
+			if syncID != "" {
+				heldPromptSyncIDs[syncID] = true
 			}
 			continue
 		}
-		findings, err := scanner.Scan(ctx, p.Content)
+		findings, err := scanEntityJSON(ctx, scanner, p)
 		if err != nil {
-			return secretHoldSummary{}, nil, fmt.Errorf("secret scan prompt %q: %w", p.SyncID, err)
+			return secretHoldSummary{}, nil, fmt.Errorf("secret scan prompt %q: %w", syncID, err)
 		}
 		if len(findings) > 0 {
 			held.prompts++
 			held.record(secrets.DetectorNames(findings))
-			if p.SyncID != "" {
-				heldPromptSyncIDs[p.SyncID] = true
+			if syncID != "" {
+				heldPromptSyncIDs[syncID] = true
 			}
 			continue
 		}
@@ -193,27 +205,43 @@ func filterChunkForSecrets(ctx context.Context, scanner secrets.Scanner, chunk *
 	} else {
 		keptSeqs = mutationSeqs
 	}
+
+	addedHold := false
 	keptMutations := make([]store.SyncMutation, 0, len(chunk.Mutations))
 	for i, mut := range chunk.Mutations {
+		normKey := normalizeHeldKey(mut.Entity, mut.EntityKey)
 		drop := false
-		if mut.Entity == store.SyncEntitySession && heldSessionIDs[mut.EntityKey] {
+
+		// Always scan every mutation payload including op=delete.
+		findings, err := secrets.ScanJSON(ctx, scanner, []byte(mut.Payload))
+		if err != nil {
+			return secretHoldSummary{}, nil, fmt.Errorf("secret scan mutation seq %d: %w", mut.Seq, err)
+		}
+		if len(findings) > 0 {
 			drop = true
-		} else if mut.Entity == store.SyncEntityObservation && heldObsSyncIDs[mut.EntityKey] {
-			drop = true
-		} else if mut.Entity == store.SyncEntityPrompt && heldPromptSyncIDs[mut.EntityKey] {
-			drop = true
-		} else if mut.Op != store.SyncOpDelete {
-			if referencesHeldEntity(mut, heldSessionIDs, heldObsSyncIDs) {
+			held.record(secrets.DetectorNames(findings))
+			switch mut.Entity {
+			case store.SyncEntitySession:
+				if normKey != "" && !heldSessionIDs[normKey] {
+					heldSessionIDs[normKey] = true
+					addedHold = true
+				}
+			case store.SyncEntityObservation:
+				if normKey != "" && !heldObsSyncIDs[normKey] {
+					heldObsSyncIDs[normKey] = true
+					addedHold = true
+				}
+			case store.SyncEntityPrompt:
+				if normKey != "" && !heldPromptSyncIDs[normKey] {
+					heldPromptSyncIDs[normKey] = true
+					addedHold = true
+				}
+			}
+		}
+
+		if !drop {
+			if isHeldMutation(mut, normKey, heldSessionIDs, heldObsSyncIDs, heldPromptSyncIDs) {
 				drop = true
-			} else {
-				findings, err := secrets.ScanJSON(ctx, scanner, []byte(mut.Payload))
-				if err != nil {
-					return secretHoldSummary{}, nil, fmt.Errorf("secret scan mutation seq %d: %w", mut.Seq, err)
-				}
-				if len(findings) > 0 {
-					drop = true
-					held.record(secrets.DetectorNames(findings))
-				}
 			}
 		}
 		if drop {
@@ -229,7 +257,119 @@ func filterChunkForSecrets(ctx context.Context, scanner secrets.Scanner, chunk *
 		chunk.Mutations = keptMutations
 	}
 
+	// Retroactive fixed-point cascade: if a mutation hold added any newly held
+	// session/observation/prompt ID, strip matching typed structs and dependents.
+	for addedHold {
+		addedHold = false
+
+		if len(chunk.Sessions) > 0 {
+			rem := make([]store.Session, 0, len(chunk.Sessions))
+			for _, s := range chunk.Sessions {
+				if heldSessionIDs[s.ID] {
+					held.sessions++
+					continue
+				}
+				rem = append(rem, s)
+			}
+			if len(rem) != len(chunk.Sessions) {
+				chunk.Sessions = rem
+			}
+		}
+
+		if len(chunk.Observations) > 0 {
+			rem := make([]store.Observation, 0, len(chunk.Observations))
+			for _, obs := range chunk.Observations {
+				syncID := strings.TrimSpace(obs.SyncID)
+				if heldSessionIDs[obs.SessionID] || (syncID != "" && heldObsSyncIDs[syncID]) {
+					held.observations++
+					if syncID != "" && !heldObsSyncIDs[syncID] {
+						heldObsSyncIDs[syncID] = true
+						addedHold = true
+					}
+					continue
+				}
+				rem = append(rem, obs)
+			}
+			if len(rem) != len(chunk.Observations) {
+				chunk.Observations = rem
+			}
+		}
+
+		if len(chunk.Prompts) > 0 {
+			rem := make([]store.Prompt, 0, len(chunk.Prompts))
+			for _, p := range chunk.Prompts {
+				syncID := strings.TrimSpace(p.SyncID)
+				if heldSessionIDs[p.SessionID] || (syncID != "" && heldPromptSyncIDs[syncID]) {
+					held.prompts++
+					if syncID != "" && !heldPromptSyncIDs[syncID] {
+						heldPromptSyncIDs[syncID] = true
+						addedHold = true
+					}
+					continue
+				}
+				rem = append(rem, p)
+			}
+			if len(rem) != len(chunk.Prompts) {
+				chunk.Prompts = rem
+			}
+		}
+
+		if len(chunk.Mutations) > 0 {
+			remMuts := make([]store.SyncMutation, 0, len(chunk.Mutations))
+			var remSeqs []int64
+			if seqsAligned {
+				remSeqs = make([]int64, 0, len(keptSeqs))
+			}
+			for i, mut := range chunk.Mutations {
+				normKey := normalizeHeldKey(mut.Entity, mut.EntityKey)
+				if isHeldMutation(mut, normKey, heldSessionIDs, heldObsSyncIDs, heldPromptSyncIDs) {
+					held.mutations++
+					if mut.Entity == store.SyncEntityObservation && normKey != "" && !heldObsSyncIDs[normKey] {
+						heldObsSyncIDs[normKey] = true
+						addedHold = true
+					}
+					if mut.Entity == store.SyncEntityPrompt && normKey != "" && !heldPromptSyncIDs[normKey] {
+						heldPromptSyncIDs[normKey] = true
+						addedHold = true
+					}
+					continue
+				}
+				remMuts = append(remMuts, mut)
+				if seqsAligned {
+					remSeqs = append(remSeqs, keptSeqs[i])
+				}
+			}
+			if len(remMuts) != len(chunk.Mutations) {
+				chunk.Mutations = remMuts
+				if seqsAligned {
+					keptSeqs = remSeqs
+				}
+			}
+		}
+	}
+
 	return held, keptSeqs, nil
+}
+
+func isHeldMutation(mut store.SyncMutation, normKey string, heldSessionIDs, heldObsSyncIDs, heldPromptSyncIDs map[string]bool) bool {
+	switch mut.Entity {
+	case store.SyncEntitySession:
+		if heldSessionIDs[normKey] {
+			return true
+		}
+	case store.SyncEntityObservation:
+		if heldObsSyncIDs[normKey] {
+			return true
+		}
+	case store.SyncEntityPrompt:
+		if heldPromptSyncIDs[normKey] {
+			return true
+		}
+	}
+	if mut.Op != store.SyncOpDelete {
+		return referencesHeldEntity(mut, heldSessionIDs, heldObsSyncIDs)
+	}
+	return false
 }
 
 func referencesHeldEntity(mut store.SyncMutation, heldSessionIDs, heldObsSyncIDs map[string]bool) bool {
@@ -241,14 +381,16 @@ func referencesHeldEntity(mut store.SyncMutation, heldSessionIDs, heldObsSyncIDs
 		SourceID  string `json:"source_id"`
 		TargetID  string `json:"target_id"`
 	}
-	if err := json.Unmarshal([]byte(mut.Payload), &fields); err != nil {
+	if err := decodeSyncPayloadForProject([]byte(mut.Payload), &fields); err != nil {
 		return false
 	}
 	if fields.SessionID != "" && heldSessionIDs[fields.SessionID] {
 		return true
 	}
 	if mut.Entity == store.SyncEntityRelation {
-		return heldObsSyncIDs[fields.SourceID] || heldObsSyncIDs[fields.TargetID]
+		sourceID := strings.TrimSpace(fields.SourceID)
+		targetID := strings.TrimSpace(fields.TargetID)
+		return (sourceID != "" && heldObsSyncIDs[sourceID]) || (targetID != "" && heldObsSyncIDs[targetID])
 	}
 	return false
 }

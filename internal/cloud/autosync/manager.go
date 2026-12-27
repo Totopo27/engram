@@ -24,6 +24,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/Gentleman-Programming/engram/v3/internal/cloud/chunkcodec"
 	"github.com/Gentleman-Programming/engram/v3/internal/cloud/constants"
 	"github.com/Gentleman-Programming/engram/v3/internal/cloud/syncguidance"
 	"github.com/Gentleman-Programming/engram/v3/internal/secrets"
@@ -711,6 +712,7 @@ func (m *Manager) push(ctx context.Context) error {
 	var failures []error
 	var afterSeq int64
 	seen := false
+	held := newSecretHoldTracker()
 	for {
 		if err := ctx.Err(); err != nil {
 			return errors.Join(append(failures, err)...)
@@ -734,7 +736,7 @@ func (m *Manager) push(ctx context.Context) error {
 			break
 		}
 		seen = true
-		failures = append(failures, m.pushPage(ctx, page)...)
+		failures = append(failures, m.pushPage(ctx, page, held)...)
 		if len(pending) < m.cfg.PushBatchSize || afterSeq >= highWater {
 			break
 		}
@@ -753,7 +755,72 @@ func (m *Manager) push(ctx context.Context) error {
 	return errors.Join(failures...)
 }
 
-func (m *Manager) pushPage(ctx context.Context, pending []store.SyncMutation) []error {
+type secretHoldTracker struct {
+	sessions map[string]bool
+	obs      map[string]bool
+}
+
+func newSecretHoldTracker() *secretHoldTracker {
+	return &secretHoldTracker{
+		sessions: make(map[string]bool),
+		obs:      make(map[string]bool),
+	}
+}
+
+func (h *secretHoldTracker) markEntity(entity, entityKey string) bool {
+	switch entity {
+	case store.SyncEntitySession:
+		if entityKey != "" && !h.sessions[entityKey] {
+			h.sessions[entityKey] = true
+			return true
+		}
+	case store.SyncEntityObservation:
+		key := strings.TrimSpace(entityKey)
+		if key != "" && !h.obs[key] {
+			h.obs[key] = true
+			return true
+		}
+	}
+	return false
+}
+
+func (h *secretHoldTracker) isDependent(mut store.SyncMutation) bool {
+	switch mut.Entity {
+	case store.SyncEntitySession:
+		if h.sessions[mut.EntityKey] {
+			return true
+		}
+	case store.SyncEntityObservation:
+		if h.obs[strings.TrimSpace(mut.EntityKey)] {
+			return true
+		}
+	}
+	if mut.Op == store.SyncOpDelete {
+		return false
+	}
+	var fields struct {
+		SessionID string `json:"session_id"`
+		SourceID  string `json:"source_id"`
+		TargetID  string `json:"target_id"`
+	}
+	if err := chunkcodec.DecodeSyncMutationPayload(mut.Payload, &fields); err != nil {
+		return false
+	}
+	if fields.SessionID != "" && h.sessions[fields.SessionID] {
+		return true
+	}
+	if mut.Entity == store.SyncEntityRelation {
+		sourceID := strings.TrimSpace(fields.SourceID)
+		targetID := strings.TrimSpace(fields.TargetID)
+		return (sourceID != "" && h.obs[sourceID]) || (targetID != "" && h.obs[targetID])
+	}
+	return false
+}
+
+func (m *Manager) pushPage(ctx context.Context, pending []store.SyncMutation, held *secretHoldTracker) []error {
+	if held == nil {
+		held = newSecretHoldTracker()
+	}
 	// Group by project (preserve order). Empty or padded project values are invalid
 	// for cloud transport: never send them, but continue with healthy project groups.
 	groups := make(map[string][]store.SyncMutation)
@@ -777,9 +844,56 @@ func (m *Manager) pushPage(ctx context.Context, pending []store.SyncMutation) []
 			return failures
 		}
 		batch := groups[project]
+		dirtySeqs := make(map[int64]bool)
+
+		// Pass 1: fail-closed scan of every mutation payload including op=delete.
+		for _, mut := range batch {
+			findings, err := secrets.ScanJSON(ctx, m.scanner, []byte(mut.Payload))
+			if err != nil {
+				// Fail closed: never push an unverified batch.
+				failures = append(failures, fmt.Errorf("secret scan seq %d: %w", mut.Seq, err))
+				return failures
+			}
+			if len(findings) > 0 {
+				dirtySeqs[mut.Seq] = true
+				held.markEntity(mut.Entity, mut.EntityKey)
+				failures = append(failures, &secretPreflightError{
+					entity:    mut.Entity,
+					entityKey: mut.EntityKey,
+					detectors: secrets.DetectorNames(findings),
+				})
+			}
+		}
+
+		// Fixed-point cascade within the batch so out-of-order children and relations are also held.
+		changed := true
+		for changed {
+			changed = false
+			for _, mut := range batch {
+				if dirtySeqs[mut.Seq] {
+					continue
+				}
+				if held.isDependent(mut) {
+					dirtySeqs[mut.Seq] = true
+					if held.markEntity(mut.Entity, mut.EntityKey) {
+						changed = true
+					}
+					failures = append(failures, &secretPreflightError{
+						entity:    mut.Entity,
+						entityKey: mut.EntityKey,
+						detectors: []string{"dependent_of_held_secret"},
+					})
+				}
+			}
+		}
+
+		// Pass 2: build clean outbound batch after secret holds and cascades.
 		entries := make([]MutationEntry, 0, len(batch))
 		seqs := make([]int64, 0, len(batch))
 		for _, mut := range batch {
+			if dirtySeqs[mut.Seq] {
+				continue
+			}
 			if mut.Entity == store.SyncEntityPrompt {
 				var identity struct {
 					SyncID  string `json:"sync_id"`
@@ -800,22 +914,6 @@ func (m *Manager) pushPage(ctx context.Context, pending []store.SyncMutation) []
 						failures = append(failures, fmt.Errorf("prompt seq %d: %w", mut.Seq, err))
 						continue
 					}
-				}
-			}
-			if mut.Op != store.SyncOpDelete {
-				findings, err := secrets.ScanJSON(ctx, m.scanner, []byte(mut.Payload))
-				if err != nil {
-					// Fail closed: never push an unverified batch.
-					failures = append(failures, fmt.Errorf("secret scan seq %d: %w", mut.Seq, err))
-					return failures
-				}
-				if len(findings) > 0 {
-					failures = append(failures, &secretPreflightError{
-						entity:    mut.Entity,
-						entityKey: mut.EntityKey,
-						detectors: secrets.DetectorNames(findings),
-					})
-					continue
 				}
 			}
 			entries = append(entries, MutationEntry{

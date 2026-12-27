@@ -3,6 +3,7 @@ package store
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -429,7 +430,7 @@ func TestScrubSecrets_ForensicDiskPurge(t *testing.T) {
 	dir := t.TempDir()
 	dbPath := filepath.Join(dir, "engram.db")
 
-	s, err := New(Config{DataDir: dir})
+	s, err := New(FallbackConfig(dir))
 	if err != nil {
 		t.Fatalf("New store: %v", err)
 	}
@@ -506,4 +507,206 @@ func TestScrubSecrets_ForensicDiskPurge(t *testing.T) {
 			t.Fatalf("raw secret bytes survived on disk in %s after scrub + VACUUM", name)
 		}
 	}
+}
+
+func TestScrubSecrets_HardeningRegressions(t *testing.T) {
+	secret := scrubSyntheticAWS()
+	scanner := secrets.NewBuiltinScanner()
+
+	t.Run("secret_egress_blocked_survives_ack_sync_mutation_seqs", func(t *testing.T) {
+		s := newTestStore(t)
+		if err := s.EnrollProject("proj-a"); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.db.Exec(`INSERT OR IGNORE INTO sync_state (target_key, lifecycle) VALUES ('cloud:proj-a', 'idle')`); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.MarkSyncBlocked("cloud:proj-a", secretEgressBlockedReason, "held 1 dirty mutation"); err != nil {
+			t.Fatal(err)
+		}
+		res, err := s.db.Exec(
+			`INSERT INTO sync_mutations (target_key, entity, entity_key, op, payload, project)
+			 VALUES ('cloud:proj-a', 'observation', 'obs-clean', 'upsert', '{"sync_id":"obs-clean","content":"ok"}', 'proj-a')`,
+		)
+		if err != nil {
+			t.Fatal(err)
+		}
+		seq, _ := res.LastInsertId()
+		if err := s.AckSyncMutationSeqs("cloud:proj-a", []int64{seq}); err != nil {
+			t.Fatal(err)
+		}
+		var lifecycle string
+		var reasonCode *string
+		if err := s.db.QueryRow(`SELECT lifecycle, reason_code FROM sync_state WHERE target_key = 'cloud:proj-a'`).Scan(&lifecycle, &reasonCode); err != nil {
+			t.Fatal(err)
+		}
+		if lifecycle != SyncLifecycleDegraded || reasonCode == nil || *reasonCode != secretEgressBlockedReason {
+			t.Fatalf("secret_egress_blocked wiped by AckSyncMutationSeqs: lifecycle=%q reason_code=%v", lifecycle, reasonCode)
+		}
+	})
+
+	t.Run("tool_name_topic_key_soft_deleted_fts_blank_project_and_delete_op", func(t *testing.T) {
+		s := newTestStore(t)
+		if err := s.CreateSession("s-h", "proj-a", "/tmp/proj-a"); err != nil {
+			t.Fatal(err)
+		}
+		obsID, err := s.AddObservation(AddObservationParams{
+			SessionID: "s-h",
+			Type:      "config",
+			Title:     "Clean title",
+			Content:   "Clean body",
+			ToolName:  "tool-" + secret,
+			TopicKey:  "topic-" + secret,
+			Project:   "proj-a",
+			Scope:     "project",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		softDelID, err := s.AddObservation(AddObservationParams{
+			SessionID: "s-h",
+			Type:      "note",
+			Title:     "GhostlyDeletedToken",
+			Content:   "Should stay out of FTS after scrub " + secret,
+			Project:   "proj-a",
+			Scope:     "project",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.db.Exec(`UPDATE observations SET deleted_at = datetime('now') WHERE id = ?`, softDelID); err != nil {
+			t.Fatal(err)
+		}
+		// Legacy blank-project row belonging to proj-a via payload $.project.
+		if _, err := s.db.Exec(
+			`INSERT INTO sync_mutations (target_key, entity, entity_key, op, payload, project)
+			 VALUES ('cloud', 'observation', 'obs-legacy', 'upsert', ?, '')`,
+			`{"sync_id":"obs-legacy","project":"proj-a","content":"legacy ` + secret + `"}`,
+		); err != nil {
+			t.Fatal(err)
+		}
+		// op=delete mutation carrying a secret payload.
+		if _, err := s.db.Exec(
+			`INSERT INTO sync_mutations (target_key, entity, entity_key, op, payload, project)
+			 VALUES ('cloud', 'observation', 'obs-del', 'delete', ?, 'proj-a')`,
+			`{"sync_id":"obs-del","content":"del ` + secret + `"}`,
+		); err != nil {
+			t.Fatal(err)
+		}
+
+		rep, err := s.ScrubSecrets(context.Background(), scanner, ScrubOptions{Project: "proj-a", Apply: true})
+		if err != nil {
+			t.Fatalf("ScrubSecrets: %v", err)
+		}
+		if rep.RedactedObservations != 2 || rep.RedactedMutations != 2 {
+			t.Fatalf("unexpected counts: %+v", rep)
+		}
+		var gotTool, gotTopic string
+		if err := s.db.QueryRow(`SELECT tool_name, topic_key FROM observations WHERE id = ?`, obsID).Scan(&gotTool, &gotTopic); err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(gotTool, secret) || strings.Contains(gotTopic, secret) {
+			t.Fatalf("tool_name/topic_key still contained secret: tool=%q topic=%q", gotTool, gotTopic)
+		}
+		// Soft-deleted observation must not be indexed in observations_fts.
+		var ftsCount int
+		if err := s.db.QueryRow(`SELECT COUNT(*) FROM observations_fts WHERE observations_fts MATCH '"GhostlyDeletedToken"'`).Scan(&ftsCount); err != nil {
+			t.Fatal(err)
+		}
+		if ftsCount != 0 {
+			t.Fatalf("soft-deleted observation was re-indexed into observations_fts (count=%d)", ftsCount)
+		}
+		var legacyPayload, delPayload string
+		if err := s.db.QueryRow(`SELECT payload FROM sync_mutations WHERE entity_key = 'obs-legacy'`).Scan(&legacyPayload); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.db.QueryRow(`SELECT payload FROM sync_mutations WHERE entity_key = 'obs-del'`).Scan(&delPayload); err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(legacyPayload, secret) || strings.Contains(delPayload, secret) {
+			t.Fatalf("legacy/delete mutation still contained secret: legacy=%q del=%q", legacyPayload, delPayload)
+		}
+	})
+
+	t.Run("scoped_zero_change_scrub_clears_only_project_state_and_last_error", func(t *testing.T) {
+		s := newTestStore(t)
+		for _, target := range []string{"cloud", "cloud:proj-a", "cloud:proj-b"} {
+			if _, err := s.db.Exec(
+				`INSERT OR REPLACE INTO sync_state (target_key, lifecycle, reason_code, reason_message, last_error)
+				 VALUES (?, 'degraded', 'secret_egress_blocked', 'blocked msg', 'stale last error')`,
+				target,
+			); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if _, err := s.ScrubSecrets(context.Background(), scanner, ScrubOptions{Project: "proj-a", Apply: true}); err != nil {
+			t.Fatalf("ScrubSecrets: %v", err)
+		}
+		for _, tc := range []struct {
+			target  string
+			cleared bool
+		}{
+			{"cloud:proj-a", true},
+			{"cloud", false},
+			{"cloud:proj-b", false},
+		} {
+			var rc, le *string
+			if err := s.db.QueryRow(`SELECT reason_code, last_error FROM sync_state WHERE target_key = ?`, tc.target).Scan(&rc, &le); err != nil {
+				t.Fatal(err)
+			}
+			if tc.cleared && (rc != nil || le != nil) {
+				t.Fatalf("expected %s cleared, got reason_code=%v last_error=%v", tc.target, rc, le)
+			}
+			if !tc.cleared && (rc == nil || *rc != secretEgressBlockedReason || le == nil) {
+				t.Fatalf("expected %s untouched, got reason_code=%v last_error=%v", tc.target, rc, le)
+			}
+		}
+	})
+
+	t.Run("busy_wal_checkpoint_returns_error_and_vacuumed_false", func(t *testing.T) {
+		dir := t.TempDir()
+		dbPath := filepath.Join(dir, "engram.db")
+		s, err := New(FallbackConfig(dir))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = s.Close() }()
+		if err := s.CreateSession("s-wal", "proj-a", "/tmp/proj-a"); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.AddObservation(AddObservationParams{
+			SessionID: "s-wal",
+			Type:      "config",
+			Title:     "WAL busy",
+			Content:   "secret=" + secret,
+			Project:   "proj-a",
+			Scope:     "project",
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		// Hold an open read transaction on a second connection to force wal_checkpoint(TRUNCATE) busy=1.
+		reader, err := sql.Open("sqlite", dbPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = reader.Close() }()
+		tx, err := reader.Begin()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = tx.Rollback() }()
+		var cnt int
+		if err := tx.QueryRow(`SELECT COUNT(*) FROM observations`).Scan(&cnt); err != nil {
+			t.Fatal(err)
+		}
+
+		rep, err := s.ScrubSecrets(context.Background(), scanner, ScrubOptions{Apply: true})
+		if err == nil {
+			t.Fatalf("expected error when WAL checkpoint is busy, got report=%+v", rep)
+		}
+		if rep.Vacuumed {
+			t.Fatalf("Vacuumed must be false when WAL checkpoint is busy, got %+v", rep)
+		}
+	})
 }
