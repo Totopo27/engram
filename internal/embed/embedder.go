@@ -322,9 +322,9 @@ func (c *HTTPClient) Embed(ctx context.Context, inputs []string) ([][]float32, e
 				Message: fmt.Sprintf("zero-norm embedding at index %d", idx),
 			}
 		}
-		invNorm := float32(1.0 / math.Sqrt(normSq))
+		norm := math.Sqrt(normSq)
 		for i := range vec {
-			vec[i] *= invNorm
+			vec[i] = float32(float64(vec[i]) / norm)
 		}
 		out[idx] = vec
 	}
@@ -348,10 +348,10 @@ func Normalize(vec []float32) ([]float32, error) {
 	if normSq == 0 || math.IsNaN(normSq) || math.IsInf(normSq, 0) {
 		return nil, &EmbedError{Reason: ReasonInvalidResponse, Message: "zero-norm vector"}
 	}
-	invNorm := float32(1.0 / math.Sqrt(normSq))
+	norm := math.Sqrt(normSq)
 	out := make([]float32, len(vec))
 	for i, v := range vec {
-		out[i] = v * invNorm
+		out[i] = float32(float64(v) / norm)
 	}
 	return out, nil
 }

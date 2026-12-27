@@ -156,16 +156,10 @@ func (s *Store) BackfillEmbeddings(ctx context.Context, embedder embed.Embedder,
 
 	result := &BackfillResult{Model: model}
 
-	// Inspect any existing vector dimension stored under this model to prevent silent drift.
+	// Inspect any existing vector dimension stored globally under this model to prevent silent drift.
 	var existingLen sql.NullInt64
-	dimSQL := `SELECT length(embedding) FROM observations WHERE deleted_at IS NULL AND embedding IS NOT NULL AND embedding_model = ?`
-	dimArgs := []any{model}
-	if project != "" {
-		dimSQL += " AND LOWER(project) = ?"
-		dimArgs = append(dimArgs, project)
-	}
-	dimSQL += " LIMIT 1"
-	if err := s.db.QueryRowContext(ctx, dimSQL, dimArgs...).Scan(&existingLen); err != nil && !errors.Is(err, sql.ErrNoRows) {
+	dimSQL := `SELECT length(embedding) FROM observations WHERE deleted_at IS NULL AND embedding IS NOT NULL AND length(embedding) > 0 AND embedding_model = ? LIMIT 1`
+	if err := s.db.QueryRowContext(ctx, dimSQL, model).Scan(&existingLen); err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return nil, err
 	}
 	if existingLen.Valid && existingLen.Int64 > 0 && existingLen.Int64%4 == 0 {
@@ -173,7 +167,7 @@ func (s *Store) BackfillEmbeddings(ctx context.Context, embedder embed.Embedder,
 	}
 
 	// Count already-embedded active rows for this model.
-	skipSQL := `SELECT COUNT(*) FROM observations WHERE deleted_at IS NULL AND embedding IS NOT NULL AND embedding_model = ?`
+	skipSQL := `SELECT COUNT(*) FROM observations WHERE deleted_at IS NULL AND embedding IS NOT NULL AND length(embedding) > 0 AND embedding_model = ?`
 	skipArgs := []any{model}
 	if project != "" {
 		skipSQL += " AND LOWER(project) = ?"
@@ -191,7 +185,7 @@ func (s *Store) BackfillEmbeddings(ctx context.Context, embedder embed.Embedder,
 		batchSQL := `SELECT id, title, content FROM observations
 			WHERE deleted_at IS NULL
 			  AND id > ?
-			  AND (embedding IS NULL OR embedding_model IS NULL OR embedding_model != ?)`
+			  AND (embedding IS NULL OR length(embedding) = 0 OR embedding_model IS NULL OR embedding_model != ?)`
 		batchArgs := []any{lastID, model}
 		if project != "" {
 			batchSQL += " AND LOWER(project) = ?"
@@ -606,9 +600,14 @@ func (s *Store) loadVectorScanCache(ctx context.Context, model string) (*vectorS
 		entries:      entries,
 		vecSlab:      vecSlab,
 	}
+	s.embedderMu.RLock()
+	active := s.embedder != nil && strings.TrimSpace(s.embedder.Model()) == model
 	s.vectorCacheMu.Lock()
-	s.vectorCache = snap
+	if active {
+		s.vectorCache = snap
+	}
 	s.vectorCacheMu.Unlock()
+	s.embedderMu.RUnlock()
 	return snap, nil
 }
 
@@ -746,13 +745,13 @@ func appendHybridFilterSQL(base string, args []any, opts SearchOptions, alias st
 	if alias != "" {
 		prefix = alias + "."
 	}
-	base += " AND (" + prefix + "expires_at IS NULL OR " + prefix + "expires_at = '' OR julianday(" + prefix + "expires_at) > julianday('now'))"
+	base += " AND (" + prefix + "expires_at IS NULL OR " + prefix + "expires_at = '' OR julianday(" + prefix + "expires_at) IS NULL OR julianday(" + prefix + "expires_at) > julianday('now'))"
 	if opts.Type != "" {
 		base += " AND " + prefix + "type = ?"
 		args = append(args, opts.Type)
 	}
 	if opts.Project != "" {
-		base += " AND LOWER(" + prefix + "project) = ?"
+		base += " AND LOWER(TRIM(" + prefix + "project)) = ?"
 		args = append(args, opts.Project)
 	}
 	if opts.Scope != "" {
@@ -769,8 +768,8 @@ func appendHybridFilterSQL(base string, args []any, opts SearchOptions, alias st
 func (s *Store) countEmbeddingCoverage(ctx context.Context, opts SearchOptions, model string) (total, embedded, otherModel int, err error) {
 	sqlQ := `SELECT
 		COUNT(*),
-		COALESCE(SUM(CASE WHEN embedding IS NOT NULL AND embedding_model = ? THEN 1 ELSE 0 END), 0),
-		COALESCE(SUM(CASE WHEN embedding IS NOT NULL AND embedding_model != ? THEN 1 ELSE 0 END), 0)
+		COALESCE(SUM(CASE WHEN embedding IS NOT NULL AND length(embedding) > 0 AND embedding_model = ? THEN 1 ELSE 0 END), 0),
+		COALESCE(SUM(CASE WHEN embedding IS NOT NULL AND length(embedding) > 0 AND embedding_model IS NOT NULL AND embedding_model != '' AND embedding_model != ? THEN 1 ELSE 0 END), 0)
 		FROM observations
 		WHERE deleted_at IS NULL`
 	args := []any{model, model}
@@ -780,7 +779,7 @@ func (s *Store) countEmbeddingCoverage(ctx context.Context, opts SearchOptions, 
 }
 
 func (s *Store) exactVectorScan(ctx context.Context, opts SearchOptions, model string, queryVec []float32, k int, minCosine float32) ([]scoredVecHit, bool, error) {
-	sqlQ := `SELECT id, embedding FROM observations WHERE deleted_at IS NULL AND embedding IS NOT NULL AND embedding_model = ?`
+	sqlQ := `SELECT id, embedding FROM observations WHERE deleted_at IS NULL AND embedding IS NOT NULL AND length(embedding) > 0 AND embedding_model = ?`
 	args := []any{model}
 	sqlQ, args = appendHybridFilterSQL(sqlQ, args, opts, "")
 
