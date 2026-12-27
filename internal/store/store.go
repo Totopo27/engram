@@ -4588,7 +4588,11 @@ func ValidateObservationTitle(title string) error {
 func observationSaveFingerprint(p AddObservationParams, title, content, project, scope, topicKey string, extra ...string) string {
 	h := sha256.New()
 	var length [8]byte
-	for _, v := range append([]string{p.SessionID, p.Type, title, content, p.ToolName, project, scope, topicKey}, extra...) {
+	fields := append([]string{p.SessionID, p.Type, title, content, p.ToolName, project, scope, topicKey}, extra...)
+	if prov := strings.TrimSpace(p.Provenance); prov != "" {
+		fields = append(fields, "provenance", prov)
+	}
+	for _, v := range fields {
 		binary.BigEndian.PutUint64(length[:], uint64(len(v)))
 		h.Write(length[:])
 		h.Write([]byte(v))
@@ -4880,9 +4884,12 @@ func (s *Store) addPreparedObservation(p AddObservationParams, title, content st
 				`UPDATE observations
 				 SET duplicate_count = duplicate_count + 1,
 				     last_seen_at = datetime('now'),
-				     updated_at = ?
+				     updated_at = ?,
+				     provenance = CASE WHEN ? != '' THEN ? ELSE provenance END
 				 WHERE id = ?`,
 				Now(),
+				p.Provenance,
+				p.Provenance,
 				existingID,
 			); err != nil {
 				return err
