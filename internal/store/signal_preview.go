@@ -114,7 +114,9 @@ func BuildSignalPreview(content string, maxRunes int) string {
 
 // stripPrivatePreviewDefense removes <private>...</private> blocks case-insensitively
 // using ASCII-only case folding so byte offsets never drift on Unicode case-expansion
-// characters (e.g., U+0130 'İ'). Unclosed <private> tags redact through EOF (fail-closed, #1558).
+// characters (e.g., U+0130 'İ'). Nested tags are tracked with depth so inner closing
+// tags never expose trailing outer secrets, and unclosed <private> tags redact through
+// EOF (fail-closed, #1558).
 func stripPrivatePreviewDefense(s string) string {
 	if indexASCIIFold(s, "<private>") < 0 {
 		return s
@@ -131,12 +133,22 @@ func stripPrivatePreviewDefense(s string) string {
 		start := pos + rel
 		b.WriteString(s[pos:start])
 		b.WriteString("[REDACTED]")
-		afterOpen := start + len("<private>")
-		closeRel := indexASCIIFold(s[afterOpen:], "</private>")
-		if closeRel < 0 {
-			break
+		pos = start + len("<private>")
+		depth := 1
+		for depth > 0 {
+			nextOpen := indexASCIIFold(s[pos:], "<private>")
+			nextClose := indexASCIIFold(s[pos:], "</private>")
+			if nextClose < 0 {
+				return b.String()
+			}
+			if nextOpen >= 0 && nextOpen < nextClose {
+				depth++
+				pos += nextOpen + len("<private>")
+			} else {
+				depth--
+				pos += nextClose + len("</private>")
+			}
 		}
-		pos = afterOpen + closeRel + len("</private>")
 	}
 	return b.String()
 }
@@ -187,6 +199,7 @@ func parsePreviewSections(s string) previewSections {
 	current := prevSecNone
 	seenHeader := false
 	inFence := false
+	fenceMarker := ""
 
 	start := 0
 	for start <= len(s) {
@@ -200,11 +213,22 @@ func parsePreviewSections(s string) previewSections {
 		}
 
 		trimmed := strings.TrimSpace(line)
-		if strings.HasPrefix(trimmed, "```") || strings.HasPrefix(trimmed, "~~~") {
-			inFence = !inFence
+		if inFence {
+			if strings.HasPrefix(trimmed, fenceMarker) {
+				inFence = false
+				fenceMarker = ""
+			}
 			continue
 		}
-		if inFence || trimmed == "" {
+		if strings.HasPrefix(trimmed, "```") || strings.HasPrefix(trimmed, "~~~") {
+			marker := trimmed[:3]
+			if start <= len(s) && hasClosingFence(s[start:], marker) {
+				inFence = true
+				fenceMarker = marker
+			}
+			continue
+		}
+		if trimmed == "" {
 			continue
 		}
 		if trimmed == "---" || trimmed == "***" {
@@ -232,6 +256,24 @@ func parsePreviewSections(s string) previewSections {
 	return out
 }
 
+func hasClosingFence(rest, marker string) bool {
+	start := 0
+	for start <= len(rest) {
+		var line string
+		if nl := strings.IndexByte(rest[start:], '\n'); nl >= 0 {
+			line = rest[start : start+nl]
+			start += nl + 1
+		} else {
+			line = rest[start:]
+			start = len(rest) + 1
+		}
+		if strings.HasPrefix(strings.TrimSpace(line), marker) {
+			return true
+		}
+	}
+	return false
+}
+
 func parsePreviewInline(
 	text string,
 	current *previewSectionKind,
@@ -240,7 +282,6 @@ func parsePreviewInline(
 	leadBuilder *strings.Builder,
 	lineStart bool,
 ) {
-	inBacktick := false
 	segStart := 0
 	isLineLead := lineStart
 
@@ -265,11 +306,10 @@ func parsePreviewInline(
 	i := 0
 	for i < len(text) {
 		if text[i] == '`' {
-			inBacktick = !inBacktick
-			i++
-			continue
-		}
-		if inBacktick {
+			if closeRel := strings.IndexByte(text[i+1:], '`'); closeRel >= 0 {
+				i += closeRel + 2
+				continue
+			}
 			i++
 			continue
 		}

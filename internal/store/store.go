@@ -7315,14 +7315,14 @@ func (s *Store) FormatCompactionContext(ctx context.Context, sessionID string) (
 	if len(pinned) > 0 {
 		b.WriteString("### Pinned\n")
 		for _, obs := range pinned {
-			fmt.Fprintf(&b, "- [%s] **%s**: %s\n", obs.Type, obs.Title, truncate(obs.Content, 300))
+			writeObservationBullet(&b, obs, false)
 		}
 		b.WriteString("\n")
 	}
 	if len(observations) > 0 {
 		b.WriteString("### Recent Observations\n")
 		for _, obs := range observations {
-			fmt.Fprintf(&b, "- [%s] **%s**: %s\n", obs.Type, obs.Title, truncate(obs.Content, 300))
+			writeObservationBullet(&b, obs, false)
 		}
 		b.WriteString("\n")
 	}
