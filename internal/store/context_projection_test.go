@@ -77,8 +77,8 @@ func TestCompactContextDoesNotReadBodies(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if len(out) == 0 || scans != 40 || fields != 80 || bodyBytes != 0 {
-				t.Fatalf("output%d rows%d fields%d body_bytes%d; want40 rows80 fields0 body bytes", len(out), scans, fields, bodyBytes)
+			if len(out) == 0 || scans != 40 || fields != 120 || bodyBytes != 0 {
+				t.Fatalf("output%d rows%d fields%d body_bytes%d; want40 rows120 fields0 body bytes", len(out), scans, fields, bodyBytes)
 			}
 			if older && !strings.Contains(out, "### Older History") {
 				t.Fatal("fixture must retain older history")
@@ -125,7 +125,7 @@ func TestCompactProjectionOutputCompatibility(t *testing.T) {
 				// only the known fixture previews before applying the existing byte policy.
 				for i, line := range lines {
 					if strings.HasPrefix(line, "- [") {
-						line = strings.TrimSuffix(line, ": "+truncate(strings.Repeat("x", 1024), 300))
+						line = strings.TrimSuffix(line, ": "+BuildSignalPreview(strings.Repeat("x", 1024), DefaultPreviewMaxRunes))
 						line = strings.TrimSuffix(line, ": old body")
 						lines[i] = line
 					}
