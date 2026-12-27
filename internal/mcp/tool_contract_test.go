@@ -492,6 +492,9 @@ func TestMCPToolContractV1(t *testing.T) {
 	if err := removeApprovedOrgDelta(live); err != nil {
 		t.Fatal(err)
 	}
+	if err := removeApprovedProvenanceDelta(live); err != nil {
+		t.Fatal(err)
+	}
 	if err := verifyMCPToolContract(fixture, live, before); err != nil {
 		t.Fatal(err)
 	}
@@ -612,6 +615,28 @@ func removeApprovedPromptWorkspaceDelta(live map[string]mcpToolSchema) error {
 // carries org for mem_search and mem_save; mem_list_projects gains the same
 // optional, free-text string filter here, which never narrows an existing
 // field. It operates on observed schemas, never on the baseline fixture.
+func removeApprovedProvenanceDelta(live map[string]mcpToolSchema) error {
+	wantEnum := []string{`"agent_inferred"`, `"passive_capture"`, `"tool_verified"`, `"unknown"`, `"user_stated"`}
+	for _, name := range []string{"mem_save", "mem_update"} {
+		tool, ok := live[name]
+		if !ok {
+			return fmt.Errorf("%s is missing", name)
+		}
+		field, ok := tool.Properties["provenance"]
+		gotEnum := slices.Clone(field.Enum)
+		slices.Sort(gotEnum)
+		if !ok || !slices.Equal(field.Types, []string{"string"}) || len(field.Properties) != 0 || len(field.Required) != 0 || field.Items != nil || !slices.Equal(gotEnum, wantEnum) || !field.Additional {
+			return fmt.Errorf("%s provenance must retain the approved optional enum string schema: %#v", name, field)
+		}
+		if slices.Contains(tool.Required, "provenance") {
+			return fmt.Errorf("%s provenance must be optional", name)
+		}
+		delete(tool.Properties, "provenance")
+		live[name] = tool
+	}
+	return nil
+}
+
 func removeApprovedOrgDelta(live map[string]mcpToolSchema) error {
 	tool, ok := live["mem_list_projects"]
 	if !ok {

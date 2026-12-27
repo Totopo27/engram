@@ -1,6 +1,6 @@
 {
   "contract_id": "engram.agent-contract/v1",
-  "digest": "de317ee5cbe964fa737f5036d1608f8107bd2e7ecbc133b34be704232bba3a48",
+  "digest": "e085474c1cb0568f1fa4ae4bcdffd45870ed20d04fd9360ca0a5388e719da466",
   "operations": {
     "mem_capture_passive": {
       "annotations": {
@@ -639,6 +639,17 @@
             "description": "Must be user_selected_after_ambiguous_project, and only after the user explicitly chose one of available_projects from an ambiguous_project error.",
             "type": "string"
           },
+          "provenance": {
+            "description": "Optional evidence provenance: tool_verified (requires actual tool/test/code evidence, never assumptions), user_stated, agent_inferred, passive_capture, or unknown (default).",
+            "enum": [
+              "tool_verified",
+              "user_stated",
+              "agent_inferred",
+              "passive_capture",
+              "unknown"
+            ],
+            "type": "string"
+          },
           "recovery_token": {
             "description": "Short-lived token returned by an ambiguous_project error. Required with project_choice_reason=user_selected_after_ambiguous_project.",
             "type": "string"
@@ -1177,6 +1188,17 @@
           "id": {
             "description": "Observation ID to update",
             "type": "number"
+          },
+          "provenance": {
+            "description": "Optional evidence provenance: tool_verified (requires actual tool/test/code evidence, never assumptions), user_stated, agent_inferred, passive_capture, or unknown.",
+            "enum": [
+              "tool_verified",
+              "user_stated",
+              "agent_inferred",
+              "passive_capture",
+              "unknown"
+            ],
+            "type": "string"
           },
           "replace": {
             "description": "Literal replacement text; requires find",
