@@ -5530,6 +5530,10 @@ func (s *Store) SearchPromptsWithOptions(query string, opts PromptSearchOptions)
 	if err := validateFTSQueryLength(query); err != nil {
 		return nil, err
 	}
+	terms := searchTerms(query)
+	if len(terms) == 0 {
+		return []Prompt{}, nil
+	}
 	limit := opts.Limit
 	if limit <= 0 {
 		limit = 10
@@ -5538,11 +5542,11 @@ func (s *Store) SearchPromptsWithOptions(query string, opts PromptSearchOptions)
 	var sqlQ string
 	var args []any
 	if mode == "all" {
-		if hasShortFTSTerm(query) {
+		if slices.ContainsFunc(terms, isShortFTSTerm) {
 			if err := validateShortTermFTSQuery(query); err != nil {
 				return nil, err
 			}
-			sqlQ, args = buildPromptLIKEQueryWithMode(searchTerms(query), opts.Project, limit, mode)
+			sqlQ, args = buildPromptLIKEQueryWithMode(terms, opts.Project, limit, mode)
 		} else {
 			sqlQ, args = buildSearchPromptsFTSQuery(sanitizeFTS(query), opts.Project, limit)
 		}
@@ -5552,8 +5556,14 @@ func (s *Store) SearchPromptsWithOptions(query string, opts PromptSearchOptions)
 			return nil, err
 		}
 		if onlyShort {
+			if len(shortTerms) == 0 {
+				return []Prompt{}, nil
+			}
 			sqlQ, args = buildPromptLIKEQueryWithMode(shortTerms, opts.Project, limit, "any")
 		} else {
+			if ftsQuery == "" {
+				return []Prompt{}, nil
+			}
 			sqlQ, args = buildSearchPromptsFTSQuery(ftsQuery, opts.Project, limit)
 		}
 	}
@@ -6140,6 +6150,18 @@ func init() {
 		}); err != nil {
 		panic(err)
 	}
+	if err := sqlite.RegisterDeterministicScalarFunction("engram_title_boost_tier", 3,
+		func(_ *sqlite.FunctionContext, args []driver.Value) (driver.Value, error) {
+			title, titleOK := args[0].(string)
+			normQuery, queryOK := args[1].(string)
+			if !titleOK || !queryOK {
+				return int64(0), nil
+			}
+			allowInt, allowOK := args[2].(int64)
+			return titleBoostTier(title, normQuery, allowOK && allowInt != 0), nil
+		}); err != nil {
+		panic(err)
+	}
 }
 
 func timelineProjectMatches(stored, requested string) bool {
@@ -6682,7 +6704,34 @@ var (
 		searchExactTitleBoost,
 		searchPhraseTitleBoost,
 	)
+	searchFTSCompositeRankUnicodeTitle = searchFTSCompositeRankBase + fmt.Sprintf(
+		" *\n\t\t(1.0 + CASE engram_title_boost_tier(o.title, ?, ?) WHEN 2 THEN %.2f WHEN 1 THEN %.2f ELSE 0.0 END)",
+		searchExactTitleBoost,
+		searchPhraseTitleBoost,
+	)
 )
+
+func isASCIIString(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] >= utf8.RuneSelf {
+			return false
+		}
+	}
+	return true
+}
+
+func titleBoostTier(title, normQuery string, allowPhrase bool) int64 {
+	if normQuery == "" {
+		return 0
+	}
+	if strings.EqualFold(strings.TrimSpace(title), normQuery) {
+		return 2
+	}
+	if allowPhrase && strings.Contains(strings.ToLower(title), strings.ToLower(normQuery)) {
+		return 1
+	}
+	return 0
+}
 
 func normalizeTitleBoostQuery(query string) (string, int) {
 	if !strings.ContainsAny(query, " \t\n\r") {
@@ -6711,7 +6760,10 @@ func buildSearchFTSQueryWithColumns(columns, ftsQuery string, shortTerms []strin
 	normTitle, wordSpaces := normalizeTitleBoostQuery(rawQuery)
 	compositeRank := searchFTSCompositeRankBase
 	usePhraseTitleBoost := wordSpaces >= 2
-	if normTitle != "" {
+	useUnicodeTitleBoost := normTitle != "" && !isASCIIString(normTitle)
+	if useUnicodeTitleBoost {
+		compositeRank = searchFTSCompositeRankUnicodeTitle
+	} else if normTitle != "" {
 		if usePhraseTitleBoost {
 			compositeRank = searchFTSCompositeRankPhraseTitle
 		} else {
@@ -6750,7 +6802,13 @@ func buildSearchFTSQueryWithColumns(columns, ftsQuery string, shortTerms []strin
 		args = append(args, opts.Org)
 	}
 
-	if normTitle != "" {
+	if useUnicodeTitleBoost {
+		allowPhrase := int64(0)
+		if usePhraseTitleBoost {
+			allowPhrase = 1
+		}
+		args = append(args, normTitle, allowPhrase)
+	} else if normTitle != "" {
 		if usePhraseTitleBoost {
 			args = append(args, normTitle, "%"+escapeLIKE(normTitle)+"%")
 		} else {
