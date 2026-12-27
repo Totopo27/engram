@@ -934,7 +934,7 @@ func (s *Store) DataDir() string {
 
 type Store struct {
 	contextHistoryNow       func() time.Time // Optional per-store clock for deterministic calendar tests.
-	nowFunc                 func() time.Time // Optional per-store clock for deterministic expiry tests.
+	nowFunc                 atomic.Pointer[func() time.Time] // Optional per-store clock for deterministic expiry tests.
 	contextHistoryAfterRead func(string)     // Optional per-store barrier for snapshot regression tests.
 	compatibilityClosed     atomic.Bool
 	compatibilityReady      bool
@@ -958,12 +958,16 @@ func (s *Store) InstanceID() string { return s.instanceID }
 // SetNowFunc overrides the clock used for ephemeral TTL/expires_at evaluation.
 // Passing nil restores time.Now.
 func (s *Store) SetNowFunc(fn func() time.Time) {
-	s.nowFunc = fn
+	if fn == nil {
+		s.nowFunc.Store(nil)
+		return
+	}
+	s.nowFunc.Store(&fn)
 }
 
 func (s *Store) nowUTC() time.Time {
-	if s.nowFunc != nil {
-		return s.nowFunc().UTC()
+	if fn := s.nowFunc.Load(); fn != nil && *fn != nil {
+		return (*fn)().UTC()
 	}
 	return time.Now().UTC()
 }
@@ -4591,7 +4595,17 @@ func ValidateObservationTitle(title string) error {
 func observationSaveFingerprint(p AddObservationParams, title, content, project, scope, topicKey string, extra ...string) string {
 	h := sha256.New()
 	var length [8]byte
-	for _, v := range append([]string{p.SessionID, p.Type, title, content, p.ToolName, project, scope, topicKey}, extra...) {
+	fields := append([]string{p.SessionID, p.Type, title, content, p.ToolName, project, scope, topicKey}, extra...)
+	if ttl := strings.TrimSpace(p.TTL); ttl != "" {
+		fields = append(fields, "ttl", ttl)
+	}
+	if exp := strings.TrimSpace(p.ExpiresAt); exp != "" {
+		if normExp, err := parseCanonicalExpiresAt(exp); err == nil {
+			exp = normExp
+		}
+		fields = append(fields, "expires_at", exp)
+	}
+	for _, v := range fields {
 		binary.BigEndian.PutUint64(length[:], uint64(len(v)))
 		h.Write(length[:])
 		h.Write([]byte(v))
@@ -4874,16 +4888,36 @@ func (s *Store) addPreparedObservation(p AddObservationParams, title, content st
 			normHash, nullableString(p.Project), scope, nullableString(p.Org), p.Type, title, window,
 		).Scan(&existingID)
 		if err == nil {
-			if _, err := s.execHook(tx,
-				`UPDATE observations
-				 SET duplicate_count = duplicate_count + 1,
-				     last_seen_at = datetime('now'),
-				     updated_at = ?
-				 WHERE id = ?`,
-				Now(),
-				existingID,
-			); err != nil {
-				return err
+			if strings.TrimSpace(p.TTL) != "" || strings.TrimSpace(p.ExpiresAt) != "" {
+				resolvedExpiry, expErr := ResolveExpiresAt(p.TTL, p.ExpiresAt, s.nowUTC())
+				if expErr != nil {
+					return expErr
+				}
+				if _, err := s.execHook(tx,
+					`UPDATE observations
+					 SET duplicate_count = duplicate_count + 1,
+					     last_seen_at = datetime('now'),
+					     updated_at = ?,
+					     expires_at = ?
+					 WHERE id = ?`,
+					Now(),
+					resolvedExpiry,
+					existingID,
+				); err != nil {
+					return err
+				}
+			} else {
+				if _, err := s.execHook(tx,
+					`UPDATE observations
+					 SET duplicate_count = duplicate_count + 1,
+					     last_seen_at = datetime('now'),
+					     updated_at = ?
+					 WHERE id = ?`,
+					Now(),
+					existingID,
+				); err != nil {
+					return err
+				}
 			}
 			obs, err = s.getObservationTx(tx, existingID)
 			if err != nil {
@@ -4971,7 +5005,7 @@ func (s *Store) pinnedObservationsLimit(ctx context.Context, project, scope stri
 	`
 	args := []any{}
 	if !showExpired {
-		query += " AND (o.expires_at IS NULL OR o.expires_at > ?)"
+		query += " AND (o.expires_at IS NULL OR o.expires_at = '' OR o.expires_at > ?)"
 		args = append(args, s.nowUTC().Format(time.RFC3339))
 	}
 
@@ -5033,7 +5067,7 @@ func (s *Store) recentUnpinnedObservations(ctx context.Context, project, scope s
 	`
 	args := []any{}
 	if !showExpired {
-		query += " AND (o.expires_at IS NULL OR o.expires_at > ?)"
+		query += " AND (o.expires_at IS NULL OR o.expires_at = '' OR o.expires_at > ?)"
 		args = append(args, s.nowUTC().Format(time.RFC3339))
 	}
 	if project != "" {
@@ -6380,7 +6414,7 @@ func (s *Store) SearchContext(ctx context.Context, query string, opts SearchOpti
 		`
 		tkArgs := []any{query}
 		if !opts.IncludeExpired {
-			tkSQL += " AND (expires_at IS NULL OR expires_at > ?)"
+			tkSQL += " AND (expires_at IS NULL OR expires_at = '' OR expires_at > ?)"
 			tkArgs = append(tkArgs, nowRFC3339)
 		}
 
@@ -6543,7 +6577,7 @@ func (s *Store) SearchPreviewsContext(ctx context.Context, query string, opts Se
 		`
 		tkArgs := []any{query}
 		if !opts.IncludeExpired {
-			tkSQL += " AND (expires_at IS NULL OR expires_at > ?)"
+			tkSQL += " AND (expires_at IS NULL OR expires_at = '' OR expires_at > ?)"
 			tkArgs = append(tkArgs, nowRFC3339)
 		}
 		if opts.Type != "" {
@@ -6710,7 +6744,7 @@ func buildSearchFTSQueryWithColumns(columns, ftsQuery string, shortTerms []strin
 	`
 	args := []any{ftsQuery}
 	if !opts.IncludeExpired {
-		sqlQ += " AND (o.expires_at IS NULL OR o.expires_at > ?)"
+		sqlQ += " AND (o.expires_at IS NULL OR o.expires_at = '' OR o.expires_at > ?)"
 		args = append(args, nowRFC3339)
 	}
 
@@ -6930,7 +6964,7 @@ func buildSearchLIKEQueryWithColumns(columns string, terms []string, opts Search
 		WHERE o.deleted_at IS NULL
 	`
 	if !opts.IncludeExpired {
-		sqlQ += " AND (o.expires_at IS NULL OR o.expires_at > ?)"
+		sqlQ += " AND (o.expires_at IS NULL OR o.expires_at = '' OR o.expires_at > ?)"
 	}
 	termGroups, args := searchLIKETermGroups(terms)
 	if !opts.IncludeExpired {

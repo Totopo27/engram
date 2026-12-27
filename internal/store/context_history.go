@@ -69,7 +69,7 @@ func (s *Store) contextHistory(ctx context.Context, project, scope string, limit
 	filter := "deleted_at IS NULL AND pinned = 0"
 	args := []any{}
 	if !showExpired {
-		filter += " AND (expires_at IS NULL OR expires_at > ?)"
+		filter += " AND (expires_at IS NULL OR expires_at = '' OR expires_at > ?)"
 		args = append(args, now.UTC().Format(time.RFC3339))
 	}
 	if project != "" {

@@ -44,8 +44,8 @@ func ParseTTLDuration(raw string) (time.Duration, error) {
 			return 0, fmt.Errorf("%w %q: %v", ErrInvalidTTL, raw, err)
 		}
 	}
-	if d <= 0 {
-		return 0, fmt.Errorf("%w %q: must be positive", ErrInvalidTTL, raw)
+	if d < time.Second {
+		return 0, fmt.Errorf("%w %q: must be at least 1s", ErrInvalidTTL, raw)
 	}
 	return d, nil
 }
