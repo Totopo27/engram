@@ -1,0 +1,174 @@
+package sync
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/Gentleman-Programming/engram/v3/internal/secrets"
+	"github.com/Gentleman-Programming/engram/v3/internal/store"
+)
+
+type failingSecretScanner struct{ err error }
+
+func (f failingSecretScanner) Scan(context.Context, string) ([]secrets.Finding, error) {
+	return nil, f.err
+}
+
+func syntheticAWSSecret() string { return "AKIA" + "9X8Y7Z6W5V4U3T2S" }
+func syntheticGHSecret() string  { return "ghp_" + "aB3dE5fG7hI9jK1lM3nO5pQ7rS9tU1vW3xY5" }
+
+func TestGitExport_SecretGate(t *testing.T) {
+	secret := syntheticAWSSecret()
+
+	t.Run("mixed_batch_exports_clean_and_holds_dirty", func(t *testing.T) {
+		s := newTestStore(t)
+		syncDir := t.TempDir()
+		if err := s.CreateSession("s-clean", "proj-a", "/tmp/proj-a"); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.AddObservation(store.AddObservationParams{
+			SessionID: "s-clean", Type: "decision", Title: "Clean obs 1", Content: "Use WAL mode.", Project: "proj-a", Scope: "project",
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.AddObservation(store.AddObservationParams{
+			SessionID: "s-clean", Type: "config", Title: "Dirty obs", Content: "AWS_KEY=" + secret, Project: "proj-a", Scope: "project",
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.AddPrompt(store.AddPromptParams{SessionID: "s-clean", Content: "clean prompt", Project: "proj-a"}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.AddPrompt(store.AddPromptParams{SessionID: "s-clean", Content: "dirty prompt " + secret, Project: "proj-a"}); err != nil {
+			t.Fatal(err)
+		}
+
+		sy := New(s, syncDir)
+		res, err := sy.ExportWithOptions("tester", "proj-a", GitExportOptions{IncludePrompts: true})
+		if err != nil {
+			t.Fatalf("ExportWithOptions error: %v", err)
+		}
+		if res.ObservationsExported != 1 || res.HeldObservations != 1 {
+			t.Fatalf("observations exported=%d held=%d, want 1/1", res.ObservationsExported, res.HeldObservations)
+		}
+		if res.PromptsExported != 1 || res.HeldPrompts != 1 {
+			t.Fatalf("prompts exported=%d held=%d, want 1/1", res.PromptsExported, res.HeldPrompts)
+		}
+		if strings.Join(res.HeldDetectors, ",") != "aws_access_key" {
+			t.Fatalf("held detectors = %v, want [aws_access_key]", res.HeldDetectors)
+		}
+		resJSON, _ := json.Marshal(res)
+		if strings.Contains(string(resJSON), secret) {
+			t.Fatalf("SyncResult leaked raw secret: %s", resJSON)
+		}
+		rawChunk, err := sy.transport.ReadChunk(res.ChunkID)
+		if err != nil {
+			t.Fatalf("ReadChunk: %v", err)
+		}
+		if strings.Contains(string(rawChunk), secret) {
+			t.Fatalf("exported chunk leaked raw secret: %s", rawChunk)
+		}
+	})
+
+	t.Run("all_dirty_returns_blocked_error_without_writing_manifest_or_chunk", func(t *testing.T) {
+		s := newTestStore(t)
+		syncDir := t.TempDir()
+		if err := s.CreateSession("s-dirty", "proj-a", "/tmp/proj-a"); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.EndSession("s-dirty", "summary with "+secret); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.AddObservation(store.AddObservationParams{
+			SessionID: "s-dirty", Type: "decision", Title: "Dependent obs", Content: "Otherwise clean body.", Project: "proj-a", Scope: "project",
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		sy := New(s, syncDir)
+		_, err := sy.Export("tester", "proj-a")
+		var blocked *SecretEgressBlockedError
+		if !errors.As(err, &blocked) {
+			t.Fatalf("expected *SecretEgressBlockedError, got %T: %v", err, err)
+		}
+		if blocked.HeldSessions != 1 || blocked.HeldObservations != 1 {
+			t.Fatalf("expected dirty session to also hold dependent obs, got %+v", blocked)
+		}
+		if strings.Contains(err.Error(), secret) {
+			t.Fatalf("error leaked raw secret: %v", err)
+		}
+		if _, statErr := os.Stat(filepath.Join(syncDir, "manifest.json")); !os.IsNotExist(statErr) {
+			t.Fatalf("manifest.json should not be created when blocked, statErr=%v", statErr)
+		}
+		synced, err := s.GetSyncedChunksForTarget(store.LocalChunkTargetKey)
+		if err != nil || len(synced) != 0 {
+			t.Fatalf("expected 0 synced chunks, got %v err=%v", synced, err)
+		}
+	})
+
+	t.Run("scanner_error_and_nil_scanner_fail_closed", func(t *testing.T) {
+		s := newTestStore(t)
+		syncDir := t.TempDir()
+		if err := s.CreateSession("s-clean", "proj-a", "/tmp/proj-a"); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.AddObservation(store.AddObservationParams{
+			SessionID: "s-clean", Type: "decision", Title: "Clean", Content: "Safe body.", Project: "proj-a", Scope: "project",
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		boom := errors.New("scanner crashed")
+		if _, err := New(s, syncDir).WithSecretScanner(failingSecretScanner{err: boom}).Export("tester", "proj-a"); !errors.Is(err, boom) {
+			t.Fatalf("expected scanner error, got %v", err)
+		}
+		if _, err := New(s, syncDir).WithSecretScanner(nil).Export("tester", "proj-a"); err == nil {
+			t.Fatal("expected error for nil scanner")
+		}
+		if _, statErr := os.Stat(filepath.Join(syncDir, "manifest.json")); !os.IsNotExist(statErr) {
+			t.Fatalf("manifest.json should not exist after scanner failure, statErr=%v", statErr)
+		}
+	})
+}
+
+func TestCloudMutationChunks_SecretGateDoesNotAckHeldSeqs(t *testing.T) {
+	s := newTestStore(t)
+	if err := s.EnrollProject("proj-a"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.CreateSession("s-cloud", "proj-a", "/tmp/proj-a"); err != nil {
+		t.Fatal(err)
+	}
+	dirtySecret := syntheticGHSecret()
+	chunk := &ChunkData{
+		Mutations: []store.SyncMutation{
+			{Seq: 101, Project: "proj-a", Entity: store.SyncEntityObservation, EntityKey: "o-dirty", Op: store.SyncOpUpsert, Payload: `{"sync_id":"o-dirty","project":"proj-a","content":"tok=` + dirtySecret + `"}`},
+		},
+	}
+
+	var acked []int64
+	oldAck := storeAckMutationSeq
+	storeAckMutationSeq = func(_ *store.Store, _ string, seqs []int64) error {
+		acked = append(acked, seqs...)
+		return nil
+	}
+	t.Cleanup(func() { storeAckMutationSeq = oldAck })
+
+	sy := NewCloudWithTransport(s, NewFileTransport(t.TempDir()), "proj-a")
+	_, err := sy.exportCloudMutationChunks(&Manifest{Version: 2}, map[string]bool{}, map[string]bool{}, "cloud:proj-a", "tester", "proj-a", chunk, []int64{101})
+	var blocked *SecretEgressBlockedError
+	if !errors.As(err, &blocked) {
+		t.Fatalf("expected *SecretEgressBlockedError, got %T: %v", err, err)
+	}
+	if len(acked) != 0 {
+		t.Fatalf("held mutation seqs must never be acked, got %v", acked)
+	}
+	if strings.Contains(err.Error(), dirtySecret) {
+		t.Fatalf("cloud block error leaked raw secret: %v", err)
+	}
+}

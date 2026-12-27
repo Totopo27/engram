@@ -18,6 +18,7 @@ import (
 	"github.com/Gentleman-Programming/engram/v3/internal/cloud/cloudstore"
 	"github.com/Gentleman-Programming/engram/v3/internal/cloud/constants"
 	"github.com/Gentleman-Programming/engram/v3/internal/project"
+	"github.com/Gentleman-Programming/engram/v3/internal/secrets"
 )
 
 // ─── Types ────────────────────────────────────────────────────────────────────
@@ -242,6 +243,25 @@ func (s *CloudServer) handleMutationPush(w http.ResponseWriter, r *http.Request)
 			"invalid":     invalid,
 		})
 		return
+	}
+
+	if !s.secretScanDisabled {
+		var allFindings []secrets.Finding
+		for _, entry := range normalizedEntries {
+			if strings.TrimSpace(entry.Op) == "delete" {
+				continue
+			}
+			findings, scanErr := secrets.ScanJSON(r.Context(), s.secretScanner, entry.Payload)
+			if scanErr != nil {
+				writeActionableError(w, http.StatusServiceUnavailable, constants.UpgradeErrorClassBlocked, "secret_scanner_unavailable", "secret scanner unavailable")
+				return
+			}
+			allFindings = append(allFindings, findings...)
+		}
+		if len(allFindings) > 0 {
+			s.writeSecretRejection(w, r, createdBy, primaryProject, cloudstore.AuditActionMutationPush, len(normalizedEntries), secrets.DetectorNames(allFindings))
+			return
+		}
 	}
 
 	acceptedSeqs, err := ms.InsertMutationBatch(managedChunkSubmissionContext(r.Context()), normalizedEntries)

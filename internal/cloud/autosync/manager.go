@@ -26,6 +26,7 @@ import (
 
 	"github.com/Gentleman-Programming/engram/v3/internal/cloud/constants"
 	"github.com/Gentleman-Programming/engram/v3/internal/cloud/syncguidance"
+	"github.com/Gentleman-Programming/engram/v3/internal/secrets"
 	"github.com/Gentleman-Programming/engram/v3/internal/store"
 )
 
@@ -112,13 +113,29 @@ type promptPreflightError struct{ err error }
 func (e *promptPreflightError) Error() string { return e.err.Error() }
 func (e *promptPreflightError) Unwrap() error { return e.err }
 
+// secretPreflightError means an outbound mutation was held back because secret
+// scanning detected credentials. It never contains raw secret values.
+type secretPreflightError struct {
+	entity    string
+	entityKey string
+	detectors []string
+}
+
+func (e *secretPreflightError) Error() string {
+	dets := strings.Join(e.detectors, ", ")
+	if dets == "" {
+		dets = "unknown"
+	}
+	return fmt.Sprintf("secret egress blocked for %s/%s (detectors: %s); run 'engram scrub' to redact local secrets", e.entity, e.entityKey, dets)
+}
+
 // Only a tree made entirely of known per-entry denials may bypass the push gate.
 func safeOutboundBlock(err error) bool {
 	if err == nil {
 		return false
 	}
 	switch e := err.(type) {
-	case *nonEnrolledPendingError, *promptPreflightError:
+	case *nonEnrolledPendingError, *promptPreflightError, *secretPreflightError:
 		return true
 	case interface{ Unwrap() []error }:
 		children := e.Unwrap()
@@ -204,9 +221,10 @@ type Config struct {
 	PollInterval           time.Duration // periodic freshness check while idle
 	PushBatchSize          int           // max mutations per push request
 	PullBatchSize          int           // max mutations per pull request
-	MaxConsecutiveFailures int           // stop retrying after this many consecutive failures
-	BaseBackoff            time.Duration // base duration for exponential backoff
-	MaxBackoff             time.Duration // ceiling for backoff duration
+	MaxConsecutiveFailures int             // stop retrying after this many consecutive failures
+	BaseBackoff            time.Duration   // base duration for exponential backoff
+	MaxBackoff             time.Duration   // ceiling for backoff duration
+	SecretScanner          secrets.Scanner // optional override; defaults to secrets.NewBuiltinScanner()
 }
 
 // DefaultConfig returns sensible production defaults.
@@ -249,6 +267,7 @@ type Manager struct {
 	store     LocalStore
 	transport CloudTransport
 	cfg       Config
+	scanner   secrets.Scanner
 
 	mu        sync.RWMutex
 	status    Status
@@ -295,10 +314,15 @@ func New(localStore LocalStore, transport CloudTransport, cfg Config) *Manager {
 	if cfg.LeaseInterval <= 0 {
 		cfg.LeaseInterval = 60 * time.Second
 	}
+	scanner := cfg.SecretScanner
+	if scanner == nil {
+		scanner = secrets.NewBuiltinScanner()
+	}
 	return &Manager{
 		store:     localStore,
 		transport: transport,
 		cfg:       cfg,
+		scanner:   scanner,
 		status:    Status{Phase: PhaseIdle},
 		dirtyCh:   make(chan struct{}, 1),
 	}
@@ -552,8 +576,11 @@ func (m *Manager) cycle(ctx context.Context) {
 
 		blockedMessage := err.Error()
 		blockedReason := constants.ReasonNonEnrolledPendingMutations
+		var secretErr *secretPreflightError
 		var nonEnrolled *nonEnrolledPendingError
-		if !errors.As(err, &nonEnrolled) {
+		if errors.As(err, &secretErr) {
+			blockedReason = constants.ReasonSecretEgressBlocked
+		} else if !errors.As(err, &nonEnrolled) {
 			blockedReason = "prompt_provenance_blocked"
 		}
 		m.recordBlocked(blockedMessage, blockedReason)
@@ -773,6 +800,22 @@ func (m *Manager) pushPage(ctx context.Context, pending []store.SyncMutation) []
 						failures = append(failures, fmt.Errorf("prompt seq %d: %w", mut.Seq, err))
 						continue
 					}
+				}
+			}
+			if mut.Op != store.SyncOpDelete {
+				findings, err := secrets.ScanJSON(ctx, m.scanner, []byte(mut.Payload))
+				if err != nil {
+					// Fail closed: never push an unverified batch.
+					failures = append(failures, fmt.Errorf("secret scan seq %d: %w", mut.Seq, err))
+					return failures
+				}
+				if len(findings) > 0 {
+					failures = append(failures, &secretPreflightError{
+						entity:    mut.Entity,
+						entityKey: mut.EntityKey,
+						detectors: secrets.DetectorNames(findings),
+					})
+					continue
 				}
 			}
 			entries = append(entries, MutationEntry{

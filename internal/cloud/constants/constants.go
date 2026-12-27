@@ -13,6 +13,7 @@ const (
 	ReasonPolicyForbidden             = "policy_forbidden"
 	ReasonTransportFailed             = "transport_failed"
 	ReasonCloudConfigError            = "cloud_config_error"
+	ReasonSecretEgressBlocked         = "secret_egress_blocked"
 
 	UpgradeStatusReady   = "ready"
 	UpgradeStatusBlocked = "blocked"
@@ -47,4 +48,5 @@ var DeterministicReasons = []string{
 	ReasonPolicyForbidden,
 	ReasonTransportFailed,
 	ReasonCloudConfigError,
+	ReasonSecretEgressBlocked,
 }

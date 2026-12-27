@@ -24,6 +24,7 @@ const (
 	CheckUnownedSessionProject            = "unowned_session_project"
 	CheckSQLiteLockContention             = "sqlite_lock_contention"
 	CheckAmbiguousActiveRuntimeSessions   = "ambiguous_active_runtime_sessions"
+	CheckSecretEgressBlocked              = "secret_egress_blocked"
 )
 
 // ReasonQuarantinedPulledSessionIdentity marks a finding of
@@ -53,6 +54,7 @@ type OrphanedPendingRelationsCheck struct{}
 type UnownedSessionProjectCheck struct{}
 type SQLiteLockContentionCheck struct{}
 type AmbiguousActiveRuntimeSessionsCheck struct{}
+type SecretEgressBlockedCheck struct{}
 
 func (SessionProjectDirectoryMismatchCheck) Code() string {
 	return CheckSessionProjectDirectoryMismatch
@@ -69,6 +71,53 @@ func (UnownedSessionProjectCheck) Code() string      { return CheckUnownedSessio
 func (SQLiteLockContentionCheck) Code() string       { return CheckSQLiteLockContention }
 func (AmbiguousActiveRuntimeSessionsCheck) Code() string {
 	return CheckAmbiguousActiveRuntimeSessions
+}
+func (SecretEgressBlockedCheck) Code() string { return CheckSecretEgressBlocked }
+
+func (c SecretEgressBlockedCheck) Run(ctx context.Context, scope Scope) (CheckResult, error) {
+	rows, err := scope.Store.DB().QueryContext(ctx, `
+		SELECT target_key, lifecycle, COALESCE(reason_code, ''), COALESCE(reason_message, ''), COALESCE(updated_at, '')
+		FROM sync_state
+		WHERE reason_code = ?
+		ORDER BY target_key ASC`, constants.ReasonSecretEgressBlocked)
+	if err != nil {
+		return CheckResult{}, err
+	}
+	defer func() { _ = rows.Close() }()
+
+	filterProject := normalizeProjectName(scope.Project)
+	findings := make([]Finding, 0)
+	evaluated := 0
+	for rows.Next() {
+		var targetKey, lifecycle, reasonCode, reasonMessage, updatedAt string
+		if err := rows.Scan(&targetKey, &lifecycle, &reasonCode, &reasonMessage, &updatedAt); err != nil {
+			return CheckResult{}, err
+		}
+		evaluated++
+		if filterProject != "" && targetKey != store.DefaultSyncTargetKey && targetKey != constants.TargetKeyCloud+":"+filterProject {
+			continue
+		}
+		findings = append(findings, Finding{
+			CheckID:    c.Code(),
+			Severity:   SeverityBlocking,
+			ReasonCode: constants.ReasonSecretEgressBlocked,
+			Message:    fmt.Sprintf("Outbound sync target %q is blocked by the fail-closed secret scanner.", targetKey),
+			Why:        "At least one pending outbound mutation matched a secret detector and was held back before leaving this machine.",
+			Evidence: mustJSON(map[string]any{
+				"target_key":     targetKey,
+				"lifecycle":      lifecycle,
+				"reason_code":    reasonCode,
+				"reason_message": reasonMessage,
+				"updated_at":     updatedAt,
+			}),
+			SafeNextStep:         "Run 'engram scrub --dry-run' and 'engram scrub --apply' to redact local secrets, then retry sync.",
+			RequiresConfirmation: true,
+		})
+	}
+	if err := rows.Err(); err != nil {
+		return CheckResult{}, err
+	}
+	return resultFromFindings(c.Code(), map[string]any{"blocked_targets_seen": evaluated}, findings), nil
 }
 
 func (c AmbiguousActiveRuntimeSessionsCheck) Run(ctx context.Context, scope Scope) (CheckResult, error) {
