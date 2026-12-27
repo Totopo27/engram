@@ -492,6 +492,9 @@ func TestMCPToolContractV1(t *testing.T) {
 	if err := removeApprovedOrgDelta(live); err != nil {
 		t.Fatal(err)
 	}
+	if err := removeApprovedTemporalDelta(live); err != nil {
+		t.Fatal(err)
+	}
 	if err := verifyMCPToolContract(fixture, live, before); err != nil {
 		t.Fatal(err)
 	}
@@ -612,6 +615,42 @@ func removeApprovedPromptWorkspaceDelta(live map[string]mcpToolSchema) error {
 // carries org for mem_search and mem_save; mem_list_projects gains the same
 // optional, free-text string filter here, which never narrows an existing
 // field. It operates on observed schemas, never on the baseline fixture.
+func removeApprovedTemporalDelta(live map[string]mcpToolSchema) error {
+	for _, name := range []string{"mem_save", "mem_update"} {
+		tool, ok := live[name]
+		if !ok {
+			return fmt.Errorf("%s is missing", name)
+		}
+		for _, prop := range []string{"ttl", "expires_at"} {
+			field, ok := tool.Properties[prop]
+			if !ok || !slices.Equal(field.Types, []string{"string"}) || len(field.Properties) != 0 || len(field.Required) != 0 || field.Items != nil || len(field.Enum) != 0 || !field.Additional {
+				return fmt.Errorf("%s %s must retain the approved optional string schema: %#v", name, prop, field)
+			}
+			if slices.Contains(tool.Required, prop) {
+				return fmt.Errorf("%s %s must be optional", name, prop)
+			}
+			delete(tool.Properties, prop)
+		}
+		live[name] = tool
+	}
+	for _, name := range []string{"mem_search", "mem_context"} {
+		tool, ok := live[name]
+		if !ok {
+			return fmt.Errorf("%s is missing", name)
+		}
+		field, ok := tool.Properties["include_expired"]
+		if !ok || !slices.Equal(field.Types, []string{"boolean"}) || len(field.Properties) != 0 || len(field.Required) != 0 || field.Items != nil || len(field.Enum) != 0 || !field.Additional {
+			return fmt.Errorf("%s include_expired must retain the approved optional boolean schema: %#v", name, field)
+		}
+		if slices.Contains(tool.Required, "include_expired") {
+			return fmt.Errorf("%s include_expired must be optional", name)
+		}
+		delete(tool.Properties, "include_expired")
+		live[name] = tool
+	}
+	return nil
+}
+
 func removeApprovedOrgDelta(live map[string]mcpToolSchema) error {
 	tool, ok := live["mem_list_projects"]
 	if !ok {

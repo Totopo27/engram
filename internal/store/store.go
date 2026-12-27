@@ -194,6 +194,7 @@ type Observation struct {
 	LastSeenAt         *string `json:"last_seen_at,omitempty"`
 	ReviewAfter        *string `json:"review_after,omitempty"`
 	SupersededBySyncID *string `json:"superseded_by_sync_id,omitempty"`
+	ExpiresAt          *string `json:"expires_at,omitempty"`
 	Pinned             bool    `json:"-"`
 	CreatedAt          string  `json:"created_at"`
 	UpdatedAt          string  `json:"updated_at"`
@@ -311,12 +312,13 @@ type TimelineResult struct {
 }
 
 type SearchOptions struct {
-	Type      string `json:"type,omitempty"`
-	Project   string `json:"project,omitempty"`
-	Scope     string `json:"scope,omitempty"`
-	Org       string `json:"org,omitempty"`
-	Limit     int    `json:"limit,omitempty"`
-	MatchMode string `json:"match_mode,omitempty"` // "" (default: any term, full matches first) | "any" | "all"
+	Type           string `json:"type,omitempty"`
+	Project        string `json:"project,omitempty"`
+	Scope          string `json:"scope,omitempty"`
+	Org            string `json:"org,omitempty"`
+	Limit          int    `json:"limit,omitempty"`
+	MatchMode      string `json:"match_mode,omitempty"` // "" (default: any term, full matches first) | "any" | "all"
+	IncludeExpired bool   `json:"include_expired,omitempty"`
 }
 
 type AddObservationParams struct {
@@ -333,6 +335,8 @@ type AddObservationParams struct {
 	Timings           *WriteTimings      `json:"-"`
 	// Org is a free-text grouping axis orthogonal to Scope (#776). Empty means unset.
 	Org            string `json:"org,omitempty"`
+	TTL            string `json:"ttl,omitempty"`
+	ExpiresAt      string `json:"expires_at,omitempty"`
 	managedRuntime *managedRuntimeWrite
 }
 
@@ -353,14 +357,16 @@ type AddObservationResult struct {
 }
 
 type UpdateObservationParams struct {
-	Type     *string `json:"type,omitempty"`
-	Title    *string `json:"title,omitempty"`
-	Content  *string `json:"content,omitempty"`
-	Find     *string `json:"find,omitempty"`
-	Replace  *string `json:"replace,omitempty"`
-	Project  *string `json:"project,omitempty"`
-	Scope    *string `json:"scope,omitempty"`
-	TopicKey *string `json:"topic_key,omitempty"`
+	Type      *string `json:"type,omitempty"`
+	Title     *string `json:"title,omitempty"`
+	Content   *string `json:"content,omitempty"`
+	Find      *string `json:"find,omitempty"`
+	Replace   *string `json:"replace,omitempty"`
+	Project   *string `json:"project,omitempty"`
+	Scope     *string `json:"scope,omitempty"`
+	TopicKey  *string `json:"topic_key,omitempty"`
+	TTL       *string `json:"ttl,omitempty"`
+	ExpiresAt *string `json:"expires_at,omitempty"`
 }
 
 type Prompt struct {
@@ -479,7 +485,7 @@ var legacySyncReviewAfterMonths = map[string]int{
 }
 
 const observationSelectColumns = `id, ifnull(sync_id, '') as sync_id, session_id, type, title, content, tool_name, project,
-	       scope, org, topic_key, revision_count, duplicate_count, last_seen_at, review_after, pinned, created_at, updated_at, deleted_at, superseded_by_sync_id`
+	       scope, org, topic_key, revision_count, duplicate_count, last_seen_at, review_after, pinned, created_at, updated_at, deleted_at, superseded_by_sync_id, expires_at`
 
 type SyncState struct {
 	TargetKey           string  `json:"target_key"`
@@ -928,6 +934,7 @@ func (s *Store) DataDir() string {
 
 type Store struct {
 	contextHistoryNow       func() time.Time // Optional per-store clock for deterministic calendar tests.
+	nowFunc                 func() time.Time // Optional per-store clock for deterministic expiry tests.
 	contextHistoryAfterRead func(string)     // Optional per-store barrier for snapshot regression tests.
 	compatibilityClosed     atomic.Bool
 	compatibilityReady      bool
@@ -947,6 +954,19 @@ type Store struct {
 
 // InstanceID returns this store's stable local-server identity.
 func (s *Store) InstanceID() string { return s.instanceID }
+
+// SetNowFunc overrides the clock used for ephemeral TTL/expires_at evaluation.
+// Passing nil restores time.Now.
+func (s *Store) SetNowFunc(fn func() time.Time) {
+	s.nowFunc = fn
+}
+
+func (s *Store) nowUTC() time.Time {
+	if s.nowFunc != nil {
+		return s.nowFunc().UTC()
+	}
+	return time.Now().UTC()
+}
 
 type enrolledProjectRepair struct {
 	done chan struct{}
@@ -4679,6 +4699,9 @@ func (s *Store) AddObservationWithResult(p AddObservationParams) (AddObservation
 	if err := p.ProjectProvenance.Validate(); err != nil {
 		return AddObservationResult{}, err
 	}
+	if _, err := ResolveExpiresAt(p.TTL, p.ExpiresAt, s.nowUTC()); err != nil {
+		return AddObservationResult{}, err
+	}
 	p.Project, _ = NormalizeProject(p.Project)
 	title, content, err := s.prepareObservationBody(p)
 	if err != nil {
@@ -4785,6 +4808,14 @@ func (s *Store) addPreparedObservation(p AddObservationParams, title, content st
 				if err := s.captureObservationVersionTx(tx, prev); err != nil {
 					return err
 				}
+				upsertExpiresAt := prev.ExpiresAt
+				if strings.TrimSpace(p.TTL) != "" || strings.TrimSpace(p.ExpiresAt) != "" {
+					resolvedExpiry, expErr := ResolveExpiresAt(p.TTL, p.ExpiresAt, s.nowUTC())
+					if expErr != nil {
+						return expErr
+					}
+					upsertExpiresAt = resolvedExpiry
+				}
 				if _, err := s.execHook(tx,
 					`UPDATE observations
 					 SET session_id = ?,
@@ -4797,7 +4828,8 @@ func (s *Store) addPreparedObservation(p AddObservationParams, title, content st
 					     normalized_hash = ?,
 					     revision_count = revision_count + 1,
 					     last_seen_at = datetime('now'),
-					     updated_at = ?
+					     updated_at = ?,
+					     expires_at = ?
 					 WHERE id = ?`,
 					p.SessionID,
 					p.Type,
@@ -4808,6 +4840,7 @@ func (s *Store) addPreparedObservation(p AddObservationParams, title, content st
 					nullableString(topicKey),
 					normHash,
 					Now(),
+					upsertExpiresAt,
 					existingID,
 				); err != nil {
 					return err
@@ -4927,8 +4960,9 @@ func (s *Store) PinnedObservations(project, scope string) ([]Observation, error)
 // limit <= 0 means "no LIMIT clause" (every pinned row, matching
 // PinnedObservations' historical unbounded behavior); a positive limit caps
 // the result via SQL LIMIT.
-func (s *Store) pinnedObservationsLimit(ctx context.Context, project, scope string, limit int, compact bool) ([]Observation, error) {
+func (s *Store) pinnedObservationsLimit(ctx context.Context, project, scope string, limit int, compact bool, includeExpired ...bool) ([]Observation, error) {
 	project, _ = NormalizeProject(project)
+	showExpired := len(includeExpired) > 0 && includeExpired[0]
 
 	query := `
 		SELECT ` + contextObservationColumns(compact) + `
@@ -4936,6 +4970,10 @@ func (s *Store) pinnedObservationsLimit(ctx context.Context, project, scope stri
 		WHERE o.deleted_at IS NULL AND o.pinned = 1
 	`
 	args := []any{}
+	if !showExpired {
+		query += " AND (o.expires_at IS NULL OR o.expires_at > ?)"
+		args = append(args, s.nowUTC().Format(time.RFC3339))
+	}
 
 	if project != "" {
 		query += " AND LOWER(o.project) = ?"
@@ -4981,8 +5019,9 @@ func (s *Store) setObservationPinned(id int64, pinned bool) error {
 	return nil
 }
 
-func (s *Store) recentUnpinnedObservations(ctx context.Context, project, scope string, limit int, compact bool) ([]Observation, error) {
+func (s *Store) recentUnpinnedObservations(ctx context.Context, project, scope string, limit int, compact bool, includeExpired ...bool) ([]Observation, error) {
 	project, _ = NormalizeProject(project)
+	showExpired := len(includeExpired) > 0 && includeExpired[0]
 	if limit <= 0 {
 		limit = s.cfg.MaxContextResults
 	}
@@ -4993,6 +5032,10 @@ func (s *Store) recentUnpinnedObservations(ctx context.Context, project, scope s
 		WHERE o.deleted_at IS NULL AND o.pinned = 0
 	`
 	args := []any{}
+	if !showExpired {
+		query += " AND (o.expires_at IS NULL OR o.expires_at > ?)"
+		args = append(args, s.nowUTC().Format(time.RFC3339))
+	}
 	if project != "" {
 		query += " AND LOWER(o.project) = ?"
 		args = append(args, project)
@@ -5825,12 +5868,15 @@ func (s *Store) validateObservationUpdate(p UpdateObservationParams) error {
 	if p.Content != nil && stripPrivateTags(*p.Content) == "" {
 		return ErrObservationContentRequired
 	}
+	if _, _, err := ResolveUpdateExpiresAt(p.TTL, p.ExpiresAt, s.nowUTC()); err != nil {
+		return err
+	}
 
 	return nil
 }
 
 func (s *Store) updateObservationTx(tx *sql.Tx, id int64, p UpdateObservationParams, expected *string) (*Observation, error) {
-	hasMetadata := p.Type != nil || p.Title != nil || p.Project != nil || p.Scope != nil || p.TopicKey != nil
+	hasMetadata := p.Type != nil || p.Title != nil || p.Project != nil || p.Scope != nil || p.TopicKey != nil || p.TTL != nil || p.ExpiresAt != nil
 	obs, err := s.getObservationTx(tx, id)
 	if errors.Is(err, sql.ErrNoRows) && expected != nil {
 		return nil, ErrObservationNotFound
@@ -5852,6 +5898,7 @@ func (s *Store) updateObservationTx(tx *sql.Tx, id int64, p UpdateObservationPar
 	}
 	scope := obs.Scope
 	topicKey := derefString(obs.TopicKey)
+	expiresAt := obs.ExpiresAt
 
 	if p.Type != nil {
 		typ = *p.Type
@@ -5884,6 +5931,11 @@ func (s *Store) updateObservationTx(tx *sql.Tx, id int64, p UpdateObservationPar
 	if p.TopicKey != nil {
 		topicKey = normalizeTopicKey(*p.TopicKey)
 	}
+	if expSet, expVal, expErr := ResolveUpdateExpiresAt(p.TTL, p.ExpiresAt, s.nowUTC()); expErr != nil {
+		return nil, expErr
+	} else if expSet {
+		expiresAt = expVal
+	}
 
 	// Capture the pre-update state when the user-visible content (title or
 	// body) actually changes (#184). Metadata-only updates (type, scope,
@@ -5904,7 +5956,8 @@ func (s *Store) updateObservationTx(tx *sql.Tx, id int64, p UpdateObservationPar
 		     topic_key = ?,
 		     normalized_hash = ?,
 		     revision_count = revision_count + 1,
-		     updated_at = ?
+		     updated_at = ?,
+		     expires_at = ?
 		 WHERE id = ? AND deleted_at IS NULL`,
 		typ,
 		title,
@@ -5914,6 +5967,7 @@ func (s *Store) updateObservationTx(tx *sql.Tx, id int64, p UpdateObservationPar
 		nullableString(topicKey),
 		hashNormalized(content),
 		Now(),
+		expiresAt,
 		id,
 	); err != nil {
 		return nil, err
@@ -6317,6 +6371,7 @@ func (s *Store) SearchContext(ctx context.Context, query string, opts SearchOpti
 	}
 
 	var directResults []SearchResult
+	nowRFC3339 := s.nowUTC().Format(time.RFC3339)
 	if strings.Contains(query, "/") {
 		tkSQL := `
 			SELECT ` + observationSelectColumns + `
@@ -6324,6 +6379,10 @@ func (s *Store) SearchContext(ctx context.Context, query string, opts SearchOpti
 			WHERE topic_key = ? AND deleted_at IS NULL
 		`
 		tkArgs := []any{query}
+		if !opts.IncludeExpired {
+			tkSQL += " AND (expires_at IS NULL OR expires_at > ?)"
+			tkArgs = append(tkArgs, nowRFC3339)
+		}
 
 		if opts.Type != "" {
 			tkSQL += " AND type = ?"
@@ -6355,7 +6414,7 @@ func (s *Store) SearchContext(ctx context.Context, query string, opts SearchOpti
 				if err := tkRows.Scan(
 					&sr.ID, &sr.SyncID, &sr.SessionID, &sr.Type, &sr.Title, &sr.Content,
 					&sr.ToolName, &sr.Project, &sr.Scope, &sr.Org, &sr.TopicKey, &sr.RevisionCount, &sr.DuplicateCount,
-					&sr.LastSeenAt, &sr.ReviewAfter, &sr.Pinned, &sr.CreatedAt, &sr.UpdatedAt, &sr.DeletedAt, &sr.SupersededBySyncID,
+					&sr.LastSeenAt, &sr.ReviewAfter, &sr.Pinned, &sr.CreatedAt, &sr.UpdatedAt, &sr.DeletedAt, &sr.SupersededBySyncID, &sr.ExpiresAt,
 				); err != nil {
 					break
 				}
@@ -6382,9 +6441,9 @@ func (s *Store) SearchContext(ctx context.Context, query string, opts SearchOpti
 		return nil, err
 	}
 	if onlyShort {
-		sqlQ, args = buildSearchLIKEQuery(shortTerms, opts, limit)
+		sqlQ, args = buildSearchLIKEQueryWithNow(shortTerms, opts, limit, nowRFC3339)
 	} else {
-		sqlQ, args = buildSearchFTSQuery(ftsQuery, shortTerms, opts, limit)
+		sqlQ, args = buildSearchFTSQueryWithNow(ftsQuery, shortTerms, opts, limit, nowRFC3339)
 	}
 	rows, err := s.queryItContextHook(ctx, sqlQ, args...)
 	if err != nil {
@@ -6410,7 +6469,7 @@ func (s *Store) SearchContext(ctx context.Context, query string, opts SearchOpti
 		if err := rows.Scan(
 			&sr.ID, &sr.SyncID, &sr.SessionID, &sr.Type, &sr.Title, &sr.Content,
 			&sr.ToolName, &sr.Project, &sr.Scope, &sr.Org, &sr.TopicKey, &sr.RevisionCount, &sr.DuplicateCount,
-			&sr.LastSeenAt, &sr.ReviewAfter, &sr.Pinned, &sr.CreatedAt, &sr.UpdatedAt, &sr.DeletedAt, &sr.SupersededBySyncID,
+			&sr.LastSeenAt, &sr.ReviewAfter, &sr.Pinned, &sr.CreatedAt, &sr.UpdatedAt, &sr.DeletedAt, &sr.SupersededBySyncID, &sr.ExpiresAt,
 			&sr.Rank,
 		); err != nil {
 			if ctxErr := ctx.Err(); ctxErr != nil {
@@ -6473,6 +6532,7 @@ func (s *Store) SearchPreviewsContext(ctx context.Context, query string, opts Se
 	}
 
 	var directResults []SearchPreviewResult
+	nowRFC3339 := s.nowUTC().Format(time.RFC3339)
 	if strings.Contains(query, "/") {
 		tkSQL := `
 			SELECT id, ifnull(sync_id, '') as sync_id, type, title,
@@ -6482,6 +6542,10 @@ func (s *Store) SearchPreviewsContext(ctx context.Context, query string, opts Se
 			WHERE topic_key = ? AND deleted_at IS NULL
 		`
 		tkArgs := []any{query}
+		if !opts.IncludeExpired {
+			tkSQL += " AND (expires_at IS NULL OR expires_at > ?)"
+			tkArgs = append(tkArgs, nowRFC3339)
+		}
 		if opts.Type != "" {
 			tkSQL += " AND type = ?"
 			tkArgs = append(tkArgs, opts.Type)
@@ -6531,9 +6595,9 @@ func (s *Store) SearchPreviewsContext(ctx context.Context, query string, opts Se
 		return nil, err
 	}
 	if onlyShort {
-		sqlQ, args = buildSearchPreviewLIKEQuery(shortTerms, opts, limit)
+		sqlQ, args = buildSearchPreviewLIKEQueryWithNow(shortTerms, opts, limit, nowRFC3339)
 	} else {
-		sqlQ, args = buildSearchPreviewFTSQuery(ftsQuery, shortTerms, opts, limit)
+		sqlQ, args = buildSearchPreviewFTSQueryWithNow(ftsQuery, shortTerms, opts, limit, nowRFC3339)
 	}
 	rows, err := s.queryItContextHook(ctx, sqlQ, args...)
 	if err != nil {
@@ -6598,17 +6662,25 @@ func buildSearchPromptsFTSQuery(ftsQuery, project string, limit int) (string, []
 }
 
 func buildSearchFTSQuery(ftsQuery string, shortTerms []string, opts SearchOptions, limit int) (string, []any) {
+	return buildSearchFTSQueryWithNow(ftsQuery, shortTerms, opts, limit, time.Now().UTC().Format(time.RFC3339))
+}
+
+func buildSearchFTSQueryWithNow(ftsQuery string, shortTerms []string, opts SearchOptions, limit int, nowRFC3339 string) (string, []any) {
 	return buildSearchFTSQueryWithColumns(`o.id, ifnull(o.sync_id, '') as sync_id, o.session_id, o.type, o.title, o.content, o.tool_name, o.project,
-	       o.scope, o.org, o.topic_key, o.revision_count, o.duplicate_count, o.last_seen_at, o.review_after, o.pinned, o.created_at, o.updated_at, o.deleted_at, o.superseded_by_sync_id`, ftsQuery, shortTerms, opts, limit)
+	       o.scope, o.org, o.topic_key, o.revision_count, o.duplicate_count, o.last_seen_at, o.review_after, o.pinned, o.created_at, o.updated_at, o.deleted_at, o.superseded_by_sync_id, o.expires_at`, ftsQuery, shortTerms, opts, limit, nowRFC3339)
 }
 
 func buildSearchPreviewFTSQuery(ftsQuery string, shortTerms []string, opts SearchOptions, limit int) (string, []any) {
-	return buildSearchFTSQueryWithColumns(`o.id, ifnull(o.sync_id, '') as sync_id, o.type, o.title,
-	       substr(o.content, 1, 300) as preview, length(o.content) > 300 as truncated,
-	       o.project, o.topic_key, o.scope, o.org, o.review_after, o.pinned, o.created_at`, ftsQuery, shortTerms, opts, limit)
+	return buildSearchPreviewFTSQueryWithNow(ftsQuery, shortTerms, opts, limit, time.Now().UTC().Format(time.RFC3339))
 }
 
-func buildSearchFTSQueryWithColumns(columns, ftsQuery string, shortTerms []string, opts SearchOptions, limit int) (string, []any) {
+func buildSearchPreviewFTSQueryWithNow(ftsQuery string, shortTerms []string, opts SearchOptions, limit int, nowRFC3339 string) (string, []any) {
+	return buildSearchFTSQueryWithColumns(`o.id, ifnull(o.sync_id, '') as sync_id, o.type, o.title,
+	       substr(o.content, 1, 300) as preview, length(o.content) > 300 as truncated,
+	       o.project, o.topic_key, o.scope, o.org, o.review_after, o.pinned, o.created_at`, ftsQuery, shortTerms, opts, limit, nowRFC3339)
+}
+
+func buildSearchFTSQueryWithColumns(columns, ftsQuery string, shortTerms []string, opts SearchOptions, limit int, nowRFC3339 string) (string, []any) {
 	rawRank := fmt.Sprintf(
 		"bm25(observations_fts, %.1f, %.1f, 0.0, 0.0, 0.0, %.1f)",
 		searchFTSTitleWeight,
@@ -6637,6 +6709,10 @@ func buildSearchFTSQueryWithColumns(columns, ftsQuery string, shortTerms []strin
 		WHERE observations_fts MATCH ? AND o.deleted_at IS NULL
 	`
 	args := []any{ftsQuery}
+	if !opts.IncludeExpired {
+		sqlQ += " AND (o.expires_at IS NULL OR o.expires_at > ?)"
+		args = append(args, nowRFC3339)
+	}
 
 	if len(shortTerms) > 0 {
 		groups, groupArgs := searchLIKETermGroups(shortTerms)
@@ -6815,14 +6891,22 @@ func escapeLIKE(term string) string {
 }
 
 func buildSearchLIKEQuery(terms []string, opts SearchOptions, limit int) (string, []any) {
+	return buildSearchLIKEQueryWithNow(terms, opts, limit, time.Now().UTC().Format(time.RFC3339))
+}
+
+func buildSearchLIKEQueryWithNow(terms []string, opts SearchOptions, limit int, nowRFC3339 string) (string, []any) {
 	return buildSearchLIKEQueryWithColumns(`o.id, ifnull(o.sync_id, '') as sync_id, o.session_id, o.type, o.title, o.content, o.tool_name, o.project,
-	       o.scope, o.org, o.topic_key, o.revision_count, o.duplicate_count, o.last_seen_at, o.review_after, o.pinned, o.created_at, o.updated_at, o.deleted_at, o.superseded_by_sync_id`, terms, opts, limit)
+	       o.scope, o.org, o.topic_key, o.revision_count, o.duplicate_count, o.last_seen_at, o.review_after, o.pinned, o.created_at, o.updated_at, o.deleted_at, o.superseded_by_sync_id, o.expires_at`, terms, opts, limit, nowRFC3339)
 }
 
 func buildSearchPreviewLIKEQuery(terms []string, opts SearchOptions, limit int) (string, []any) {
+	return buildSearchPreviewLIKEQueryWithNow(terms, opts, limit, time.Now().UTC().Format(time.RFC3339))
+}
+
+func buildSearchPreviewLIKEQueryWithNow(terms []string, opts SearchOptions, limit int, nowRFC3339 string) (string, []any) {
 	return buildSearchLIKEQueryWithColumns(`o.id, ifnull(o.sync_id, '') as sync_id, o.type, o.title,
 	       substr(o.content, 1, 300) as preview, length(o.content) > 300 as truncated,
-	       o.project, o.topic_key, o.scope, o.org, o.review_after, o.pinned, o.created_at`, terms, opts, limit)
+	       o.project, o.topic_key, o.scope, o.org, o.review_after, o.pinned, o.created_at`, terms, opts, limit, nowRFC3339)
 }
 
 // searchLIKETermGroups builds one escaped condition per term over the columns
@@ -6838,14 +6922,20 @@ func searchLIKETermGroups(terms []string) (groups []string, args []any) {
 	return groups, args
 }
 
-func buildSearchLIKEQueryWithColumns(columns string, terms []string, opts SearchOptions, limit int) (string, []any) {
+func buildSearchLIKEQueryWithColumns(columns string, terms []string, opts SearchOptions, limit int, nowRFC3339 string) (string, []any) {
 	sqlQ := `
 		SELECT ` + columns + `,
 		       0.0 AS rank
 		FROM observations o
 		WHERE o.deleted_at IS NULL
 	`
+	if !opts.IncludeExpired {
+		sqlQ += " AND (o.expires_at IS NULL OR o.expires_at > ?)"
+	}
 	termGroups, args := searchLIKETermGroups(terms)
+	if !opts.IncludeExpired {
+		args = append([]any{nowRFC3339}, args...)
+	}
 	joiner := " AND "
 	if opts.MatchMode == "any" {
 		joiner = " OR "
@@ -7087,6 +7177,9 @@ type ContextOptions struct {
 	// `- [type] **title**` instead of `- [type] **title**: <300 chars of
 	// body>`. Sessions and prompts bullets are unaffected.
 	Compact bool
+
+	// IncludeExpired includes observations whose expires_at timestamp has passed.
+	IncludeExpired bool
 }
 
 // FormatContext is a thin wrapper around FormatContextWithOptions using a
@@ -7134,18 +7227,18 @@ func (s *Store) FormatContextWithOptionsContext(ctx context.Context, project, sc
 				limit = byteLimit
 			}
 		}
-		if pinned, err = s.pinnedObservationsLimit(ctx, project, scope, limit, opts.Compact); err != nil {
+		if pinned, err = s.pinnedObservationsLimit(ctx, project, scope, limit, opts.Compact, opts.IncludeExpired); err != nil {
 			return "", err
 		}
 	}
 
 	var olderGroups []historyGroup
 	if opts.OlderHistory {
-		now := time.Now().UTC()
+		now := s.nowUTC()
 		if s.contextHistoryNow != nil {
 			now = s.contextHistoryNow().UTC()
 		}
-		observations, olderGroups, err = s.contextHistory(ctx, project, scope, opts.Observations, now, opts.Compact)
+		observations, olderGroups, err = s.contextHistory(ctx, project, scope, opts.Observations, now, opts.Compact, opts.IncludeExpired)
 		if err != nil {
 			return "", err
 		}
@@ -7157,7 +7250,7 @@ func (s *Store) FormatContextWithOptionsContext(ctx context.Context, project, sc
 		if limit == 0 {
 			limit = s.cfg.MaxContextResults
 		}
-		if observations, err = s.recentUnpinnedObservations(ctx, project, scope, limit, opts.Compact); err != nil {
+		if observations, err = s.recentUnpinnedObservations(ctx, project, scope, limit, opts.Compact, opts.IncludeExpired); err != nil {
 			return "", err
 		}
 	}
@@ -14148,7 +14241,7 @@ func scanObservationRow(scanner observationScanner, o *Observation) error {
 	return scanner.Scan(
 		&o.ID, &o.SyncID, &o.SessionID, &o.Type, &o.Title, &o.Content,
 		&o.ToolName, &o.Project, &o.Scope, &o.Org, &o.TopicKey, &o.RevisionCount, &o.DuplicateCount, &o.LastSeenAt, &o.ReviewAfter,
-		&o.Pinned, &o.CreatedAt, &o.UpdatedAt, &o.DeletedAt, &o.SupersededBySyncID,
+		&o.Pinned, &o.CreatedAt, &o.UpdatedAt, &o.DeletedAt, &o.SupersededBySyncID, &o.ExpiresAt,
 	)
 }
 

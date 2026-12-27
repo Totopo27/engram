@@ -1,6 +1,6 @@
 {
   "contract_id": "engram.agent-contract/v1",
-  "digest": "de317ee5cbe964fa737f5036d1608f8107bd2e7ecbc133b34be704232bba3a48",
+  "digest": "6e15dfa37867bfe7659c1bbde07b82f16de0e2308c2fcd2622f8c3e3eeb4823a",
   "operations": {
     "mem_capture_passive": {
       "annotations": {
@@ -197,6 +197,10 @@
         "properties": {
           "compact": {
             "description": "Drop the inline content preview from observation bullets to save tokens.",
+            "type": "boolean"
+          },
+          "include_expired": {
+            "description": "Include observations whose expires_at timestamp has passed (default: false).",
             "type": "boolean"
           },
           "max_bytes": {
@@ -623,6 +627,10 @@
             "description": "Structured content using **What**, **Why**, **Where**, **Learned** format. Required unless observation alias is provided.",
             "type": "string"
           },
+          "expires_at": {
+            "description": "Optional RFC3339 expiration timestamp for ephemeral observations. Cannot be combined with ttl.",
+            "type": "string"
+          },
           "observation": {
             "description": "Backward-compatible alias for content. Prefer content for new clients.",
             "type": "string"
@@ -657,6 +665,10 @@
           },
           "topic_key": {
             "description": "Optional topic identifier for upserts (e.g. architecture/auth-model). Reuses and updates the latest observation in same project+scope.",
+            "type": "string"
+          },
+          "ttl": {
+            "description": "Optional ephemeral time-to-live (e.g. \"24h\", \"7d\", \"30d\"). Cannot be combined with expires_at.",
             "type": "string"
           },
           "type": {
@@ -771,6 +783,10 @@
         "properties": {
           "all_projects": {
             "description": "Search across every project instead of the current one. When true, the project argument is ignored and results may come from any project. Useful for recalling decisions logged elsewhere when you don't know the project key.",
+            "type": "boolean"
+          },
+          "include_expired": {
+            "description": "Include observations whose expires_at timestamp has passed (default: false).",
             "type": "boolean"
           },
           "limit": {
@@ -1170,6 +1186,10 @@
             "description": "Required expected owner, checked atomically against the observation; independent of the server's current project",
             "type": "string"
           },
+          "expires_at": {
+            "description": "Optional RFC3339 expiration timestamp; empty string clears expiry. Cannot be combined with ttl.",
+            "type": "string"
+          },
           "find": {
             "description": "Literal case-sensitive text to replace everywhere; requires replace",
             "type": "string"
@@ -1192,6 +1212,10 @@
           },
           "topic_key": {
             "description": "New topic key (normalized internally)",
+            "type": "string"
+          },
+          "ttl": {
+            "description": "Optional ephemeral time-to-live (e.g. \"24h\", \"7d\", \"30d\"). Cannot be combined with expires_at.",
             "type": "string"
           },
           "type": {
