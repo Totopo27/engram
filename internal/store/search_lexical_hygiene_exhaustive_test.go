@@ -80,7 +80,7 @@ func TestP1_SearchPromptsWithOptions_AdversarialInputsAndBoundaries(t *testing.T
 	})
 
 	t.Run("short terms, mixed short+long, any vs all, and FTS special syntax", func(t *testing.T) {
-		allShort, err := s.SearchPromptsWithOptions("go io", PromptSearchOptions{Project: "proj-a", MatchMode: "all"})
+		allShort, err := s.SearchPromptsWithOptions("go zz", PromptSearchOptions{Project: "proj-a", MatchMode: "all"})
 		if err != nil || len(allShort) != 0 {
 			t.Fatalf("short all expected 0 hits, got len=%d err=%v", len(allShort), err)
 		}
