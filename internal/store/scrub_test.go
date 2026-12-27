@@ -709,4 +709,104 @@ func TestScrubSecrets_HardeningRegressions(t *testing.T) {
 			t.Fatalf("Vacuumed must be false when WAL checkpoint is busy, got %+v", rep)
 		}
 	})
+
+	t.Run("json_escaped_text_column_and_legacy_blank_project_session_fallback", func(t *testing.T) {
+		s := newTestStore(t)
+		if err := s.CreateSession("s-leg", "proj-a", "/tmp/proj-a"); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.db.Exec(`INSERT OR REPLACE INTO sync_state (target_key, lifecycle, reason_code) VALUES ('cloud:proj-a', 'degraded', 'secret_egress_blocked')`); err != nil {
+			t.Fatal(err)
+		}
+		// JSON-escaped secret stored directly in an observation content column.
+		escapedObsID, err := s.AddObservation(AddObservationParams{
+			SessionID: "s-leg",
+			Type:      "config",
+			Title:     "JSON escaped",
+			Content:   `{"k":"\u0041KIA9X8Y7Z6W5V4U3T2S"}`,
+			Project:   "proj-a",
+			Scope:     "project",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Legacy blank-project observation, version, prompt, and relation owned by session s-leg (proj-a).
+		res, err := s.db.Exec(
+			`INSERT INTO observations (sync_id, session_id, type, title, content, project, scope)
+			 VALUES ('obs-blank', 's-leg', 'config', 'Blank', ?, '', 'project')`,
+			"key="+secret,
+		)
+		if err != nil {
+			t.Fatal(err)
+		}
+		blankObsID, _ := res.LastInsertId()
+		if _, err := s.db.Exec(
+			`INSERT INTO observation_versions (observation_id, title, content, version) VALUES (?, 'v', ?, 1)`,
+			blankObsID, "ver="+secret,
+		); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.db.Exec(
+			`INSERT INTO user_prompts (sync_id, session_id, content, project) VALUES ('p-blank', 's-leg', ?, '')`,
+			"prompt="+secret,
+		); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.db.Exec(
+			`INSERT INTO memory_relations (sync_id, source_id, target_id, relation, reason, judgment_status)
+			 VALUES ('rel-blank', 'obs-blank', 'obs-blank', 'supersedes', ?, 'confirmed')`,
+			"reason="+secret,
+		); err != nil {
+			t.Fatal(err)
+		}
+		// Legacy blank-project session mutation carrying only JSON "id" (no "project").
+		if _, err := s.db.Exec(
+			`INSERT INTO sync_mutations (target_key, entity, entity_key, op, payload, project)
+			 VALUES ('cloud', 'session', 's-leg', 'upsert', ?, '')`,
+			`{"id":"s-leg","summary":"sum=` + secret + `"}`,
+		); err != nil {
+			t.Fatal(err)
+		}
+
+		// Without DropUnredactable: JSON-escaped obs stays Unredactable so sync_state stays blocked, while blank-project rows are redacted.
+		rep, err := s.ScrubSecrets(context.Background(), scanner, ScrubOptions{Project: "proj-a", Apply: true})
+		if err != nil {
+			t.Fatalf("ScrubSecrets: %v", err)
+		}
+		if rep.RedactedObservations != 1 || rep.RedactedVersions != 1 || rep.RedactedPrompts != 1 || rep.RedactedRelations != 1 || rep.RedactedMutations != 1 {
+			t.Fatalf("expected legacy blank-project rows redacted, got %+v", rep)
+		}
+		if len(rep.Unredactable) != 1 || rep.Unredactable[0].Entity != "observation" {
+			t.Fatalf("expected JSON-escaped observation flagged unredactable, got %+v", rep.Unredactable)
+		}
+		var rc *string
+		if err := s.db.QueryRow(`SELECT reason_code FROM sync_state WHERE target_key = 'cloud:proj-a'`).Scan(&rc); err != nil {
+			t.Fatal(err)
+		}
+		if rc == nil || *rc != secretEgressBlockedReason {
+			t.Fatalf("expected sync_state to remain blocked while unredactable exists, got %v", rc)
+		}
+
+		// With DropUnredactable: JSON-escaped obs is removed and sync_state clears.
+		rep2, err := s.ScrubSecrets(context.Background(), scanner, ScrubOptions{Project: "proj-a", Apply: true, DropUnredactable: true})
+		if err != nil {
+			t.Fatalf("ScrubSecrets drop: %v", err)
+		}
+		if rep2.DroppedUnredactable != 1 || len(rep2.Unredactable) != 0 {
+			t.Fatalf("expected JSON-escaped obs dropped, got %+v", rep2)
+		}
+		var cnt int
+		if err := s.db.QueryRow(`SELECT COUNT(*) FROM observations WHERE id = ?`, escapedObsID).Scan(&cnt); err != nil {
+			t.Fatal(err)
+		}
+		if cnt != 0 {
+			t.Fatalf("expected JSON-escaped observation deleted, count=%d", cnt)
+		}
+		if err := s.db.QueryRow(`SELECT reason_code FROM sync_state WHERE target_key = 'cloud:proj-a'`).Scan(&rc); err != nil {
+			t.Fatal(err)
+		}
+		if rc != nil {
+			t.Fatalf("expected sync_state cleared after dropping unredactable, got %q", *rc)
+		}
+	})
 }

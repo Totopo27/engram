@@ -161,4 +161,30 @@ func TestScanAndRedactJSON(t *testing.T) {
 			t.Fatalf("secret survived double-encoded RedactJSON: %s", out)
 		}
 	})
+
+	t.Run("nested_malformed_and_truncated_json_unicode_escape_fail_closed", func(t *testing.T) {
+		cases := map[string]string{
+			"trailing_garbage": `{"payload":"{\"k\":\"\\u0041KIA9X8Y7Z6W5V4U3T2S\"} trailing"}`,
+			"truncated":        `{"payload":"{\"k\":\"\\u0041KIA9X8Y7Z6W5V4U3T2S\""}`,
+		}
+		for name, rawStr := range cases {
+			t.Run(name, func(t *testing.T) {
+				raw := []byte(rawStr)
+				findings, err := ScanJSON(ctx, scanner, raw)
+				if err != nil {
+					t.Fatalf("ScanJSON error: %v", err)
+				}
+				if got := strings.Join(DetectorNames(findings), ","); got != "aws_access_key" {
+					t.Fatalf("ScanJSON detectors = %q, want aws_access_key", got)
+				}
+				out, changed, unredactable, dets, err := RedactJSON(ctx, scanner, raw)
+				if err != nil {
+					t.Fatalf("RedactJSON error: %v", err)
+				}
+				if !unredactable || changed || string(out) != string(raw) {
+					t.Fatalf("expected unredactable unchanged output, got changed=%v unredactable=%v dets=%v out=%s", changed, unredactable, dets, out)
+				}
+			})
+		}
+	})
 }

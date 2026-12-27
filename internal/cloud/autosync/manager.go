@@ -758,13 +758,36 @@ func (m *Manager) push(ctx context.Context) error {
 type secretHoldTracker struct {
 	sessions map[string]bool
 	obs      map[string]bool
+	prompts  map[string]bool
 }
 
 func newSecretHoldTracker() *secretHoldTracker {
 	return &secretHoldTracker{
 		sessions: make(map[string]bool),
 		obs:      make(map[string]bool),
+		prompts:  make(map[string]bool),
 	}
+}
+
+func resolveAutosyncMutationKey(mut store.SyncMutation) string {
+	key := mut.EntityKey
+	if mut.Entity != store.SyncEntitySession {
+		key = strings.TrimSpace(key)
+	}
+	if key != "" {
+		return key
+	}
+	var fields struct {
+		ID     string `json:"id"`
+		SyncID string `json:"sync_id"`
+	}
+	if err := chunkcodec.DecodeSyncMutationPayload(mut.Payload, &fields); err != nil {
+		return ""
+	}
+	if mut.Entity == store.SyncEntitySession {
+		return fields.ID
+	}
+	return strings.TrimSpace(fields.SyncID)
 }
 
 func (h *secretHoldTracker) markEntity(entity, entityKey string) bool {
@@ -780,18 +803,29 @@ func (h *secretHoldTracker) markEntity(entity, entityKey string) bool {
 			h.obs[key] = true
 			return true
 		}
+	case store.SyncEntityPrompt:
+		key := strings.TrimSpace(entityKey)
+		if key != "" && !h.prompts[key] {
+			h.prompts[key] = true
+			return true
+		}
 	}
 	return false
 }
 
 func (h *secretHoldTracker) isDependent(mut store.SyncMutation) bool {
+	key := resolveAutosyncMutationKey(mut)
 	switch mut.Entity {
 	case store.SyncEntitySession:
-		if h.sessions[mut.EntityKey] {
+		if key != "" && h.sessions[key] {
 			return true
 		}
 	case store.SyncEntityObservation:
-		if h.obs[strings.TrimSpace(mut.EntityKey)] {
+		if key != "" && h.obs[key] {
+			return true
+		}
+	case store.SyncEntityPrompt:
+		if key != "" && h.prompts[key] {
 			return true
 		}
 	}
@@ -838,16 +872,15 @@ func (m *Manager) pushPage(ctx context.Context, pending []store.SyncMutation, he
 		groups[project] = append(groups[project], mut)
 	}
 
+	dirtySeqs := make(map[int64]bool)
+
+	// Pass 1: fail-closed scan of every mutation across ALL project groups before pushing any group.
 	for _, project := range order {
 		if err := ctx.Err(); err != nil {
 			failures = append(failures, err)
 			return failures
 		}
-		batch := groups[project]
-		dirtySeqs := make(map[int64]bool)
-
-		// Pass 1: fail-closed scan of every mutation payload including op=delete.
-		for _, mut := range batch {
+		for _, mut := range groups[project] {
 			findings, err := secrets.ScanJSON(ctx, m.scanner, []byte(mut.Payload))
 			if err != nil {
 				// Fail closed: never push an unverified batch.
@@ -856,7 +889,7 @@ func (m *Manager) pushPage(ctx context.Context, pending []store.SyncMutation, he
 			}
 			if len(findings) > 0 {
 				dirtySeqs[mut.Seq] = true
-				held.markEntity(mut.Entity, mut.EntityKey)
+				held.markEntity(mut.Entity, resolveAutosyncMutationKey(mut))
 				failures = append(failures, &secretPreflightError{
 					entity:    mut.Entity,
 					entityKey: mut.EntityKey,
@@ -864,18 +897,21 @@ func (m *Manager) pushPage(ctx context.Context, pending []store.SyncMutation, he
 				})
 			}
 		}
+	}
 
-		// Fixed-point cascade within the batch so out-of-order children and relations are also held.
-		changed := true
-		for changed {
-			changed = false
-			for _, mut := range batch {
+	// Fixed-point cascade across ALL project groups so a dirty shared session in a
+	// later group holds clean dependents in an earlier group before any push occurs.
+	changed := true
+	for changed {
+		changed = false
+		for _, project := range order {
+			for _, mut := range groups[project] {
 				if dirtySeqs[mut.Seq] {
 					continue
 				}
 				if held.isDependent(mut) {
 					dirtySeqs[mut.Seq] = true
-					if held.markEntity(mut.Entity, mut.EntityKey) {
+					if held.markEntity(mut.Entity, resolveAutosyncMutationKey(mut)) {
 						changed = true
 					}
 					failures = append(failures, &secretPreflightError{
@@ -886,8 +922,15 @@ func (m *Manager) pushPage(ctx context.Context, pending []store.SyncMutation, he
 				}
 			}
 		}
+	}
 
-		// Pass 2: build clean outbound batch after secret holds and cascades.
+	// Pass 2: build clean outbound batches and push per project group.
+	for _, project := range order {
+		if err := ctx.Err(); err != nil {
+			failures = append(failures, err)
+			return failures
+		}
+		batch := groups[project]
 		entries := make([]MutationEntry, 0, len(batch))
 		seqs := make([]int64, 0, len(batch))
 		for _, mut := range batch {

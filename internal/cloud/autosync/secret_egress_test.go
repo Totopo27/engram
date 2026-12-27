@@ -101,4 +101,29 @@ func TestAutosync_SecretEgressGate(t *testing.T) {
 			t.Fatalf("blockedReason = %q, want %q", ls.blockedReason, constants.ReasonSecretEgressBlocked)
 		}
 	})
+
+	t.Run("cross_project_shared_session_blank_key_cascades_before_push", func(t *testing.T) {
+		ls := newFakeLocalStore()
+		ls.mutations = []store.SyncMutation{
+			{Seq: 1, Project: "proj-a", Entity: store.SyncEntityObservation, EntityKey: "obs-dep-a", Op: store.SyncOpUpsert, Payload: `{"sync_id":"obs-dep-a","session_id":"s-shared-dirty","project":"proj-a","content":"clean child"}`},
+			{Seq: 2, Project: "proj-a", Entity: store.SyncEntityObservation, EntityKey: "obs-ok-a", Op: store.SyncOpUpsert, Payload: `{"sync_id":"obs-ok-a","session_id":"s-clean","project":"proj-a","content":"safe note"}`},
+			{Seq: 3, Project: "proj-b", Entity: store.SyncEntitySession, EntityKey: "", Op: store.SyncOpUpsert, Payload: `{"id":"s-shared-dirty","project":"proj-b","summary":"key=` + secret + `"}`},
+		}
+		tr := &fakeCloudTransport{
+			pushResult: &PushMutationsResult{AcceptedSeqs: []int64{2}},
+			pullResult: &PullMutationsResponse{},
+		}
+		mgr := New(ls, tr, DefaultConfig())
+		mgr.cycle(context.Background())
+
+		if len(tr.pushed) != 1 || len(tr.pushed[0]) != 1 || tr.pushed[0][0].EntityKey != "obs-ok-a" {
+			t.Fatalf("expected only obs-ok-a pushed across groups, got %+v", tr.pushed)
+		}
+		if len(ls.ackedSeqs) != 1 || ls.ackedSeqs[0] != 2 {
+			t.Fatalf("expected only seq 2 acked, got %v", ls.ackedSeqs)
+		}
+		if ls.blockedReason != constants.ReasonSecretEgressBlocked {
+			t.Fatalf("blockedReason = %q, want %q", ls.blockedReason, constants.ReasonSecretEgressBlocked)
+		}
+	})
 }

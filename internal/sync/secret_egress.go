@@ -106,6 +106,23 @@ func normalizeHeldKey(entity, key string) string {
 	return strings.TrimSpace(key)
 }
 
+func resolveMutationHeldKey(mut store.SyncMutation) string {
+	if key := normalizeHeldKey(mut.Entity, mut.EntityKey); key != "" {
+		return key
+	}
+	var fields struct {
+		ID     string `json:"id"`
+		SyncID string `json:"sync_id"`
+	}
+	if err := decodeSyncPayloadForProject([]byte(mut.Payload), &fields); err != nil {
+		return ""
+	}
+	if mut.Entity == store.SyncEntitySession {
+		return fields.ID
+	}
+	return strings.TrimSpace(fields.SyncID)
+}
+
 // filterChunkForSecrets scans outbound chunk entities (all JSON-serialized fields,
 // plus every mutation including op=delete) and removes any record containing
 // detected secrets along with dependent records that would orphan FKs.
@@ -209,7 +226,7 @@ func filterChunkForSecrets(ctx context.Context, scanner secrets.Scanner, chunk *
 	addedHold := false
 	keptMutations := make([]store.SyncMutation, 0, len(chunk.Mutations))
 	for i, mut := range chunk.Mutations {
-		normKey := normalizeHeldKey(mut.Entity, mut.EntityKey)
+		normKey := resolveMutationHeldKey(mut)
 		drop := false
 
 		// Always scan every mutation payload including op=delete.
@@ -321,7 +338,7 @@ func filterChunkForSecrets(ctx context.Context, scanner secrets.Scanner, chunk *
 				remSeqs = make([]int64, 0, len(keptSeqs))
 			}
 			for i, mut := range chunk.Mutations {
-				normKey := normalizeHeldKey(mut.Entity, mut.EntityKey)
+				normKey := resolveMutationHeldKey(mut)
 				if isHeldMutation(mut, normKey, heldSessionIDs, heldObsSyncIDs, heldPromptSyncIDs) {
 					held.mutations++
 					if mut.Entity == store.SyncEntityObservation && normKey != "" && !heldObsSyncIDs[normKey] {

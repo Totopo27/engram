@@ -2545,9 +2545,14 @@ func cmdSync(cfg store.Config) {
 		}
 	}
 
-	markCloudSyncOutcome := func() {
+	markCloudSyncOutcome := func(preserveSecretBlock bool) {
 		if !cloudEnabled {
 			return
+		}
+		if preserveSecretBlock {
+			if state, stateErr := s.GetSyncState(cloudTargetKey); stateErr == nil && state != nil && state.ReasonCode != nil && strings.TrimSpace(*state.ReasonCode) == constants.ReasonSecretEgressBlocked {
+				return
+			}
 		}
 		hasPending, err := s.HasPendingSyncMutationsForProject(project)
 		if err != nil {
@@ -2626,7 +2631,7 @@ func cmdSync(cfg store.Config) {
 			}
 			fatal(err)
 		}
-		markCloudSyncOutcome()
+		markCloudSyncOutcome(true)
 
 		if result.ChunksImported == 0 {
 			fmt.Println("No new chunks to import.")
@@ -2697,7 +2702,7 @@ func cmdSync(cfg store.Config) {
 		}
 		fatal(err)
 	}
-	markCloudSyncOutcome()
+	markCloudSyncOutcome(false)
 
 	if heldTotal := result.HeldSessions + result.HeldObservations + result.HeldPrompts + result.HeldMutations; heldTotal > 0 {
 		dets := strings.Join(result.HeldDetectors, ", ")

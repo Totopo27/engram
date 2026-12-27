@@ -242,4 +242,32 @@ func TestFilterChunkForSecrets_AllFieldsRetroactiveAndCascades(t *testing.T) {
 			t.Fatalf("expected only seq 5 kept, muts=%+v seqs=%v", chunk.Mutations, keptSeqs)
 		}
 	})
+
+	t.Run("blank_entity_key_extracts_id_from_payload_and_cascades", func(t *testing.T) {
+		chunk := &ChunkData{
+			Sessions: []store.Session{{ID: "s-blank-key", Project: "proj-a", Directory: "/tmp"}},
+			Observations: []store.Observation{
+				{SyncID: "o-dep", SessionID: "s-blank-key", Type: "decision", Title: "clean", Content: "clean"},
+				{SyncID: "o-ok", SessionID: "s-other", Type: "decision", Title: "clean", Content: "clean"},
+			},
+			Mutations: []store.SyncMutation{
+				{Seq: 1, Entity: store.SyncEntitySession, EntityKey: "", Op: store.SyncOpUpsert, Payload: `{"id":"s-blank-key","summary":"` + aws + `"}`},
+				{Seq: 2, Entity: store.SyncEntityObservation, EntityKey: "o-dep", Op: store.SyncOpUpsert, Payload: `{"sync_id":"o-dep","session_id":"s-blank-key","content":"clean"}`},
+				{Seq: 3, Entity: store.SyncEntityObservation, EntityKey: "o-ok", Op: store.SyncOpUpsert, Payload: `{"sync_id":"o-ok","session_id":"s-other","content":"clean"}`},
+			},
+		}
+		_, keptSeqs, err := filterChunkForSecrets(ctx, scanner, chunk, []int64{1, 2, 3})
+		if err != nil {
+			t.Fatalf("filterChunkForSecrets: %v", err)
+		}
+		if len(chunk.Sessions) != 0 {
+			t.Fatalf("expected s-blank-key retroactively dropped, got %+v", chunk.Sessions)
+		}
+		if len(chunk.Observations) != 1 || chunk.Observations[0].SyncID != "o-ok" {
+			t.Fatalf("expected only o-ok kept, got %+v", chunk.Observations)
+		}
+		if len(chunk.Mutations) != 1 || chunk.Mutations[0].Seq != 3 || len(keptSeqs) != 1 || keptSeqs[0] != 3 {
+			t.Fatalf("expected only seq 3 kept, muts=%+v seqs=%v", chunk.Mutations, keptSeqs)
+		}
+	})
 }

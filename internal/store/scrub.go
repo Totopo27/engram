@@ -297,57 +297,98 @@ func loadSessionProjects(ctx context.Context, q sqlQueryExecutor) (map[string]st
 	return out, nil
 }
 
-func decodeScrubPayloadMeta(payload string) (project string, sessionID string, ok bool) {
+func decodeScrubPayloadMeta(payload string) (project string, sessionID string, id string, ok bool) {
 	trimmed := strings.TrimSpace(payload)
 	if trimmed == "" {
-		return "", "", false
+		return "", "", "", false
 	}
 	raw := []byte(trimmed)
 	for i := 0; i < 4 && len(raw) > 0 && raw[0] == '"'; i++ {
 		var inner string
 		if err := json.Unmarshal(raw, &inner); err != nil {
-			return "", "", false
+			return "", "", "", false
 		}
 		raw = []byte(strings.TrimSpace(inner))
 	}
 	var meta struct {
 		Project   *string `json:"project"`
 		SessionID string  `json:"session_id"`
+		ID        string  `json:"id"`
 	}
 	if err := json.Unmarshal(raw, &meta); err != nil {
-		return "", "", false
+		return "", "", "", false
 	}
 	if meta.Project != nil {
 		project = strings.TrimSpace(*meta.Project)
 	}
-	return project, meta.SessionID, true
+	return project, meta.SessionID, meta.ID, true
 }
 
 // resolveBlankRowProject resolves ownership for legacy blank-project sync rows.
 // Returns (normalizedProject, resolved).
-func resolveBlankRowProject(payload string, sessionProjectByID map[string]string) (string, bool) {
-	proj, sessID, ok := decodeScrubPayloadMeta(payload)
-	if !ok {
-		return "", false
-	}
-	if proj != "" {
+func resolveBlankRowProject(entity, entityKey, payload string, sessionProjectByID map[string]string) (string, bool) {
+	proj, sessID, id, ok := decodeScrubPayloadMeta(payload)
+	if ok && proj != "" {
 		norm, _ := NormalizeProject(proj)
 		return strings.TrimSpace(norm), strings.TrimSpace(norm) != ""
 	}
-	if sessID != "" {
+	if ok && sessID != "" {
 		if sp := strings.TrimSpace(sessionProjectByID[sessID]); sp != "" {
 			norm, _ := NormalizeProject(sp)
 			return strings.TrimSpace(norm), strings.TrimSpace(norm) != ""
 		}
 	}
+	if entity == SyncEntitySession {
+		if ok && id != "" {
+			if sp := strings.TrimSpace(sessionProjectByID[id]); sp != "" {
+				norm, _ := NormalizeProject(sp)
+				return strings.TrimSpace(norm), strings.TrimSpace(norm) != ""
+			}
+		}
+		if entityKey != "" {
+			if sp := strings.TrimSpace(sessionProjectByID[entityKey]); sp != "" {
+				norm, _ := NormalizeProject(sp)
+				return strings.TrimSpace(norm), strings.TrimSpace(norm) != ""
+			}
+		}
+	}
 	return "", false
+}
+
+// redactTextField runs plaintext double-pass redaction and also checks any
+// JSON-looking text value with ScanJSON so JSON-escaped secrets (e.g. \u0041)
+// that filterChunkForSecrets holds back are flagged unredactable instead of
+// falsely reported clean by engram scrub.
+func redactTextField(ctx context.Context, scanner secrets.Scanner, text string) (secrets.RedactResult, error) {
+	res, err := secrets.Redact(ctx, scanner, text)
+	if err != nil {
+		return secrets.RedactResult{}, err
+	}
+	if res.Unredactable {
+		return res, nil
+	}
+	trimmed := strings.TrimSpace(res.Text)
+	if len(trimmed) > 0 && (trimmed[0] == '{' || trimmed[0] == '[' || trimmed[0] == '"') {
+		jsonFindings, scanErr := secrets.ScanJSON(ctx, scanner, []byte(res.Text))
+		if scanErr != nil {
+			return secrets.RedactResult{}, scanErr
+		}
+		if len(jsonFindings) > 0 {
+			return secrets.RedactResult{
+				Text:         text,
+				Unredactable: true,
+				Detectors:    mergeDetectorLists(res.Detectors, secrets.DetectorNames(jsonFindings)),
+			}, nil
+		}
+	}
+	return res, nil
 }
 
 func redactNullString(ctx context.Context, scanner secrets.Scanner, ns sql.NullString) (out sql.NullString, changed bool, unredactable bool, detectors []string, err error) {
 	if !ns.Valid || ns.String == "" {
 		return ns, false, false, nil, nil
 	}
-	res, err := secrets.Redact(ctx, scanner, ns.String)
+	res, err := redactTextField(ctx, scanner, ns.String)
 	if err != nil {
 		return sql.NullString{}, false, false, nil, err
 	}
@@ -373,10 +414,11 @@ func scrubObservations(
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	query := `SELECT id, title, content, tool_name, topic_key, type, org, project FROM observations`
+	query := `SELECT o.id, o.title, o.content, o.tool_name, o.topic_key, o.type, o.org, o.project FROM observations o`
 	var args []any
 	if normProject != "" {
-		query += ` WHERE LOWER(COALESCE(project, '')) = LOWER(?)`
+		query += ` LEFT JOIN sessions s ON s.id = o.session_id
+			WHERE LOWER(COALESCE(NULLIF(TRIM(o.project), ''), s.project, '')) = LOWER(?)`
 		args = append(args, normProject)
 	}
 	rows, err := q.QueryContext(ctx, query, args...)
@@ -410,15 +452,15 @@ func scrubObservations(
 
 	report.ScannedObservations = len(items)
 	for _, r := range items {
-		titleRes, err := secrets.Redact(ctx, scanner, r.title)
+		titleRes, err := redactTextField(ctx, scanner, r.title)
 		if err != nil {
 			return fmt.Errorf("scrub observation %d title: %w", r.id, err)
 		}
-		contentRes, err := secrets.Redact(ctx, scanner, r.content)
+		contentRes, err := redactTextField(ctx, scanner, r.content)
 		if err != nil {
 			return fmt.Errorf("scrub observation %d content: %w", r.id, err)
 		}
-		typeRes, err := secrets.Redact(ctx, scanner, r.obsType)
+		typeRes, err := redactTextField(ctx, scanner, r.obsType)
 		if err != nil {
 			return fmt.Errorf("scrub observation %d type: %w", r.id, err)
 		}
@@ -503,7 +545,8 @@ func scrubObservationVersions(
 		JOIN observations o ON o.id = v.observation_id`
 	var args []any
 	if normProject != "" {
-		query += ` WHERE LOWER(COALESCE(o.project, '')) = LOWER(?)`
+		query += ` LEFT JOIN sessions s ON s.id = o.session_id
+			WHERE LOWER(COALESCE(NULLIF(TRIM(o.project), ''), s.project, '')) = LOWER(?)`
 		args = append(args, normProject)
 	}
 	rows, err := q.QueryContext(ctx, query, args...)
@@ -532,11 +575,11 @@ func scrubObservationVersions(
 
 	report.ScannedVersions = len(items)
 	for _, r := range items {
-		titleRes, err := secrets.Redact(ctx, scanner, r.title)
+		titleRes, err := redactTextField(ctx, scanner, r.title)
 		if err != nil {
 			return fmt.Errorf("scrub observation_version %d title: %w", r.id, err)
 		}
-		contentRes, err := secrets.Redact(ctx, scanner, r.content)
+		contentRes, err := redactTextField(ctx, scanner, r.content)
 		if err != nil {
 			return fmt.Errorf("scrub observation_version %d content: %w", r.id, err)
 		}
@@ -613,7 +656,7 @@ func scrubSessions(
 
 	report.ScannedSessions = len(items)
 	for _, r := range items {
-		res, err := secrets.Redact(ctx, scanner, r.summary)
+		res, err := redactTextField(ctx, scanner, r.summary)
 		if err != nil {
 			return fmt.Errorf("scrub session %q summary: %w", r.id, err)
 		}
@@ -655,10 +698,11 @@ func scrubPrompts(
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	query := `SELECT id, content, project FROM user_prompts`
+	query := `SELECT p.id, p.content, p.project FROM user_prompts p`
 	var args []any
 	if normProject != "" {
-		query += ` WHERE LOWER(COALESCE(project, '')) = LOWER(?)`
+		query += ` LEFT JOIN sessions s ON s.id = p.session_id
+			WHERE LOWER(COALESCE(NULLIF(TRIM(p.project), ''), s.project, '')) = LOWER(?)`
 		args = append(args, normProject)
 	}
 	rows, err := q.QueryContext(ctx, query, args...)
@@ -687,7 +731,7 @@ func scrubPrompts(
 
 	report.ScannedPrompts = len(items)
 	for _, r := range items {
-		res, err := secrets.Redact(ctx, scanner, r.content)
+		res, err := redactTextField(ctx, scanner, r.content)
 		if err != nil {
 			return fmt.Errorf("scrub prompt %d: %w", r.id, err)
 		}
@@ -740,8 +784,9 @@ func scrubRelations(
 		query += ` WHERE (
 			EXISTS (
 				SELECT 1 FROM observations o
+				LEFT JOIN sessions s ON s.id = o.session_id
 				WHERE (o.sync_id = r.source_id OR o.sync_id = r.target_id)
-				  AND LOWER(COALESCE(o.project, '')) = LOWER(?)
+				  AND LOWER(COALESCE(NULLIF(TRIM(o.project), ''), s.project, '')) = LOWER(?)
 			)
 			OR EXISTS (
 				SELECT 1 FROM sessions s
@@ -777,11 +822,11 @@ func scrubRelations(
 
 	report.ScannedRelations = len(items)
 	for _, r := range items {
-		reasonRes, err := secrets.Redact(ctx, scanner, r.reason)
+		reasonRes, err := redactTextField(ctx, scanner, r.reason)
 		if err != nil {
 			return fmt.Errorf("scrub relation %d reason: %w", r.id, err)
 		}
-		evidenceRes, err := secrets.Redact(ctx, scanner, r.evidence)
+		evidenceRes, err := redactTextField(ctx, scanner, r.evidence)
 		if err != nil {
 			return fmt.Errorf("scrub relation %d evidence: %w", r.id, err)
 		}
@@ -831,7 +876,7 @@ func scrubMutations(
 	if err := ctx.Err(); err != nil {
 		return false, err
 	}
-	query := `SELECT seq, COALESCE(project, ''), payload, acked_at, disposition FROM sync_mutations WHERE payload != '' AND payload != '{}'`
+	query := `SELECT seq, COALESCE(project, ''), COALESCE(entity, ''), COALESCE(entity_key, ''), payload, acked_at, disposition FROM sync_mutations WHERE payload != '' AND payload != '{}'`
 	var args []any
 	if normProject != "" {
 		query += ` AND (LOWER(COALESCE(project, '')) = LOWER(?) OR TRIM(COALESCE(project, '')) = '')`
@@ -844,6 +889,8 @@ func scrubMutations(
 	type mutRow struct {
 		seq         int64
 		project     string
+		entity      string
+		entityKey   string
 		payload     string
 		ackedAt     sql.NullString
 		disposition string
@@ -851,7 +898,7 @@ func scrubMutations(
 	var items []mutRow
 	for rows.Next() {
 		var r mutRow
-		if err := rows.Scan(&r.seq, &r.project, &r.payload, &r.ackedAt, &r.disposition); err != nil {
+		if err := rows.Scan(&r.seq, &r.project, &r.entity, &r.entityKey, &r.payload, &r.ackedAt, &r.disposition); err != nil {
 			_ = rows.Close()
 			return false, fmt.Errorf("scrub scan sync_mutation: %w", err)
 		}
@@ -865,7 +912,7 @@ func scrubMutations(
 
 	for _, r := range items {
 		if normProject != "" && strings.TrimSpace(r.project) == "" {
-			resolved, ok := resolveBlankRowProject(r.payload, sessionProjectByID)
+			resolved, ok := resolveBlankRowProject(r.entity, r.entityKey, r.payload, sessionProjectByID)
 			if !ok {
 				// Cannot attribute ownership safely: check read-only so sync_state stays blocked if dirty.
 				findings, scanErr := secrets.ScanJSON(ctx, scanner, []byte(r.payload))
@@ -940,7 +987,7 @@ func scrubDeferred(
 	if err := ctx.Err(); err != nil {
 		return false, err
 	}
-	query := `SELECT sync_id, COALESCE(project, ''), payload FROM sync_apply_deferred WHERE payload != '' AND payload != '{}'`
+	query := `SELECT sync_id, COALESCE(project, ''), COALESCE(entity, ''), COALESCE(entity_key, ''), payload FROM sync_apply_deferred WHERE payload != '' AND payload != '{}'`
 	var args []any
 	if normProject != "" {
 		query += ` AND (LOWER(COALESCE(project, '')) = LOWER(?) OR TRIM(COALESCE(project, '')) = '')`
@@ -951,14 +998,16 @@ func scrubDeferred(
 		return false, fmt.Errorf("scrub query sync_apply_deferred: %w", err)
 	}
 	type deferredRow struct {
-		syncID  string
-		project string
-		payload string
+		syncID    string
+		project   string
+		entity    string
+		entityKey string
+		payload   string
 	}
 	var items []deferredRow
 	for rows.Next() {
 		var r deferredRow
-		if err := rows.Scan(&r.syncID, &r.project, &r.payload); err != nil {
+		if err := rows.Scan(&r.syncID, &r.project, &r.entity, &r.entityKey, &r.payload); err != nil {
 			_ = rows.Close()
 			return false, fmt.Errorf("scrub scan sync_apply_deferred: %w", err)
 		}
@@ -972,7 +1021,7 @@ func scrubDeferred(
 
 	for _, r := range items {
 		if normProject != "" && strings.TrimSpace(r.project) == "" {
-			resolved, ok := resolveBlankRowProject(r.payload, sessionProjectByID)
+			resolved, ok := resolveBlankRowProject(r.entity, r.entityKey, r.payload, sessionProjectByID)
 			if !ok {
 				findings, scanErr := secrets.ScanJSON(ctx, scanner, []byte(r.payload))
 				if scanErr != nil {

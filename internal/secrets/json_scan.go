@@ -230,6 +230,15 @@ func redactJSONDepth(ctx context.Context, scanner Scanner, raw []byte, depth int
 		return raw, false, true, detectors, nil
 	}
 	if !didChange {
+		if depth == 0 {
+			checkFindings, scanErr := ScanJSON(ctx, scanner, raw)
+			if scanErr != nil {
+				return nil, false, false, nil, scanErr
+			}
+			if len(checkFindings) > 0 {
+				return raw, false, true, DetectorNames(checkFindings), nil
+			}
+		}
 		return raw, false, false, nil, nil
 	}
 
@@ -334,23 +343,22 @@ func redactValue(ctx context.Context, scanner Scanner, v any, depth int, changed
 	case string:
 		cur := x
 		if depth < maxNestedJSONDepth && looksLikeNestedJSON(cur) {
-			if _, _, nestedValid := parseStrictJSON([]byte(cur)); nestedValid {
-				nestedOut, nestedChanged, nestedUnredactable, nestedDets, nestedErr := redactJSONDepth(ctx, scanner, []byte(cur), depth+1)
-				if nestedErr != nil {
-					return nil, nestedErr
-				}
-				if len(nestedDets) > 0 {
-					*detectors = append(*detectors, nestedDets...)
-				}
-				if nestedUnredactable {
-					*unredactable = true
-					return x, nil
-				}
-				if nestedChanged {
-					cur = string(nestedOut)
-					*changed = true
-				}
+			nestedOut, nestedChanged, nestedUnredactable, nestedDets, nestedErr := redactJSONDepth(ctx, scanner, []byte(cur), depth+1)
+			if nestedErr != nil {
+				return nil, nestedErr
 			}
+			if len(nestedDets) > 0 {
+				*detectors = append(*detectors, nestedDets...)
+			}
+			if nestedUnredactable {
+				*unredactable = true
+				return x, nil
+			}
+			if nestedChanged {
+				*changed = true
+				return string(nestedOut), nil
+			}
+			return cur, nil
 		}
 		res, err := Redact(ctx, scanner, cur)
 		if err != nil {

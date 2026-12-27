@@ -215,3 +215,55 @@ func TestUpgradePaths_InvalidSecretScannerFailsClosed(t *testing.T) {
 		t.Fatal("expected runUpgradeRemirror to fail closed on invalid ENGRAM_SECRET_SCANNER")
 	}
 }
+
+func TestCmdSync_CloudImportPreservesSecretBlocked(t *testing.T) {
+	dir := t.TempDir()
+	cfg := store.FallbackConfig(dir)
+	s, err := store.New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.EnrollProject("proj-a"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.MarkSyncBlocked("cloud:proj-a", "secret_egress_blocked", "held 1 dirty mutation"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	oldArgs, oldExit := os.Args, exitFunc
+	oldImport, oldStatus := syncImportWithProgress, syncStatus
+	t.Cleanup(func() {
+		os.Args, exitFunc = oldArgs, oldExit
+		syncImportWithProgress, syncStatus = oldImport, oldStatus
+	})
+	exitFunc = func(code int) { t.Fatalf("unexpected exit %d", code) }
+	syncImportWithProgress = func(_ *engramsync.Syncer, _ func(engramsync.ImportProgress)) (*engramsync.ImportResult, error) {
+		return &engramsync.ImportResult{}, nil
+	}
+	syncStatus = func(_ *engramsync.Syncer) (int, int, int, error) {
+		return 0, 0, 0, nil
+	}
+
+	t.Setenv("ENGRAM_CLOUD_SYNC", "1")
+	t.Setenv("ENGRAM_CLOUD_SERVER", "https://example.invalid")
+	t.Setenv("ENGRAM_CLOUD_TOKEN", "tok")
+	os.Args = []string{"engram", "sync", "--cloud", "--import", "--project", "proj-a"}
+
+	captureStdoutStderr(t, func() { cmdSync(cfg) })
+
+	s, err = store.New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = s.Close() }()
+	state, err := s.GetSyncState("cloud:proj-a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if state == nil || state.ReasonCode == nil || *state.ReasonCode != "secret_egress_blocked" {
+		t.Fatalf("expected secret_egress_blocked preserved after cloud import, got %+v", state)
+	}
+}
