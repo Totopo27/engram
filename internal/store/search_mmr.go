@@ -1,6 +1,7 @@
 package store
 
 import (
+	"math"
 	"slices"
 	"strings"
 	"unicode"
@@ -147,7 +148,7 @@ func mmrNormalizedSearchRel(ranks []float64) []float64 {
 		return rel
 	}
 	for i, r := range ranks {
-		if r < 0 {
+		if r < 0 && !math.IsNaN(r) && !math.IsInf(r, 0) {
 			rel[i] = -r
 		}
 		if i > 0 && rel[i] > rel[i-1] {
@@ -216,6 +217,9 @@ func mmrSelect[T any](items []T, limit int, lambda float64, meta []mmrItem) []T 
 }
 
 func mmrRerankSearchResults(results []SearchResult, limit int) []SearchResult {
+	if limit <= 0 {
+		return results[:0]
+	}
 	if len(results) <= 1 || limit <= 1 {
 		return results[:min(len(results), limit)]
 	}
@@ -240,6 +244,9 @@ func mmrRerankSearchResults(results []SearchResult, limit int) []SearchResult {
 }
 
 func mmrRerankSearchPreviewResults(results []SearchPreviewResult, limit int) []SearchPreviewResult {
+	if limit <= 0 {
+		return results[:0]
+	}
 	if len(results) <= 1 || limit <= 1 {
 		return results[:min(len(results), limit)]
 	}
@@ -264,6 +271,9 @@ func mmrRerankSearchPreviewResults(results []SearchPreviewResult, limit int) []S
 }
 
 func mmrSelectObservations(obs []Observation, limit int) []Observation {
+	if limit <= 0 {
+		return obs[:0]
+	}
 	if len(obs) <= 1 || limit <= 1 {
 		return obs[:min(len(obs), limit)]
 	}
