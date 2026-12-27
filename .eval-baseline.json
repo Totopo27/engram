@@ -12,6 +12,7 @@
       "unique_topic_ratio_at_5": 0.96,
       "false_positive_rate": 0,
       "tokens_per_unique_relevant_fact": 160.9643,
+      "median_reply_chars": 1735.5,
       "preview_signal_hit_rate": 0
     },
     "exact_symbol": {
@@ -24,6 +25,7 @@
       "unique_topic_ratio_at_5": 1,
       "false_positive_rate": 0,
       "tokens_per_unique_relevant_fact": 57.7647,
+      "median_reply_chars": 332,
       "preview_signal_hit_rate": 0.0667
     },
     "negative_unanswerable": {
@@ -36,6 +38,7 @@
       "unique_topic_ratio_at_5": 0,
       "false_positive_rate": 0.9,
       "tokens_per_unique_relevant_fact": 0,
+      "median_reply_chars": 1253,
       "preview_signal_hit_rate": 0
     },
     "prose_title": {
@@ -48,6 +51,7 @@
       "unique_topic_ratio_at_5": 1,
       "false_positive_rate": 0,
       "tokens_per_unique_relevant_fact": 98.9271,
+      "median_reply_chars": 1946,
       "preview_signal_hit_rate": 0.1538
     },
     "redundant_cluster": {
@@ -60,6 +64,7 @@
       "unique_topic_ratio_at_5": 0.26,
       "false_positive_rate": 0,
       "tokens_per_unique_relevant_fact": 107.2625,
+      "median_reply_chars": 969,
       "preview_signal_hit_rate": 0
     },
     "synonym_paraphrase": {
@@ -72,6 +77,7 @@
       "unique_topic_ratio_at_5": 0.9333,
       "false_positive_rate": 0,
       "tokens_per_unique_relevant_fact": 167.4167,
+      "median_reply_chars": 1701,
       "preview_signal_hit_rate": 0
     }
   },
@@ -85,6 +91,7 @@
     "unique_topic_ratio_at_5": 0.8307,
     "false_positive_rate": 0,
     "tokens_per_unique_relevant_fact": 118.4671,
+    "median_reply_chars": 1336.7,
     "preview_signal_hit_rate": 0.0441
   },
   "stale_leakage_rate": 0.4571,

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"flag"
+	"fmt"
 	"math"
 	"os"
 	"path/filepath"
@@ -12,13 +13,15 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode"
 )
 
 const (
-	evalProjectName      = "eval-repo"
-	evalScope            = "project"
-	evalBaselineFileName = ".eval-baseline.json"
-	evalTolerance        = 0.01
+	evalProjectName          = "eval-repo"
+	evalScope                = "project"
+	evalBaselineFileName     = ".eval-baseline.json"
+	evalTolerance            = 0.01
+	evalTokenBudgetTolerance = 0.10
 )
 
 var (
@@ -81,6 +84,7 @@ type evalCategoryMetrics struct {
 	UniqueTopicRatioAt5         float64 `json:"unique_topic_ratio_at_5"`
 	FalsePositiveRate           float64 `json:"false_positive_rate"`
 	TokensPerUniqueRelevantFact float64 `json:"tokens_per_unique_relevant_fact"`
+	MedianReplyChars            float64 `json:"median_reply_chars"`
 	PreviewSignalHitRate        float64 `json:"preview_signal_hit_rate"`
 }
 
@@ -226,6 +230,61 @@ func safeDiv(num, den float64) float64 {
 	return num / den
 }
 
+func medianFloat64(vals []int) float64 {
+	if len(vals) == 0 {
+		return 0
+	}
+	sorted := make([]int, len(vals))
+	copy(sorted, vals)
+	sort.Ints(sorted)
+	n := len(sorted)
+	if n%2 == 1 {
+		return float64(sorted[n/2])
+	}
+	return round4(float64(sorted[n/2-1]+sorted[n/2]) / 2.0)
+}
+
+func evalWordRuns(s string) []string {
+	var words []string
+	var buf strings.Builder
+	flush := func() {
+		if buf.Len() > 0 {
+			words = append(words, buf.String())
+			buf.Reset()
+		}
+	}
+	for _, r := range strings.ToLower(s) {
+		if unicode.IsLetter(r) || unicode.IsDigit(r) {
+			buf.WriteRune(r)
+		} else {
+			flush()
+		}
+	}
+	flush()
+	return words
+}
+
+func maxConsecutiveSharedWords(query, doc string) int {
+	qw := evalWordRuns(query)
+	dw := evalWordRuns(doc)
+	if len(qw) == 0 || len(dw) == 0 {
+		return 0
+	}
+	maxRun := 0
+	for i := range qw {
+		for j := range dw {
+			r := 0
+			for i+r < len(qw) && j+r < len(dw) && qw[i+r] == dw[j+r] {
+				r++
+			}
+			if r > maxRun {
+				maxRun = r
+			}
+		}
+	}
+	return maxRun
+}
+
 func computeNDCGAtK(results []SearchPreviewResult, byID map[int64]evalCorpusDoc, rel map[string]int, k int) float64 {
 	if len(rel) == 0 {
 		return 0
@@ -296,6 +355,7 @@ func runEvalSuite(t *testing.T, s *Store, byID map[int64]evalCorpusDoc, qs evalQ
 		fpHits        int
 		tokFactSum    float64
 		tokFactN      int
+		replyChars    []int
 		signalHitSum  int
 		signalNeedles int
 	}
@@ -322,6 +382,12 @@ func runEvalSuite(t *testing.T, s *Store, byID map[int64]evalCorpusDoc, qs evalQ
 		if err != nil {
 			t.Fatalf("search query %s (%q): %v", q.ID, q.Query, err)
 		}
+
+		replyChars := 0
+		for _, r := range results {
+			replyChars += len(r.Title) + len(r.Preview)
+		}
+		acc.replyChars = append(acc.replyChars, replyChars)
 
 		acc.queries++
 		if q.Category == "negative_unanswerable" {
@@ -389,6 +455,7 @@ func runEvalSuite(t *testing.T, s *Store, byID map[int64]evalCorpusDoc, qs evalQ
 		a := accums[name]
 		var m evalCategoryMetrics
 		m.Queries = a.queries
+		m.MedianReplyChars = medianFloat64(a.replyChars)
 		if name == "negative_unanswerable" {
 			m.FalsePositiveRate = round4(safeDiv(float64(a.fpHits), float64(a.queries)))
 		} else {
@@ -410,6 +477,7 @@ func runEvalSuite(t *testing.T, s *Store, byID map[int64]evalCorpusDoc, qs evalQ
 			macro.NDCGAt10 += m.NDCGAt10
 			macro.UniqueTopicRatioAt5 += m.UniqueTopicRatioAt5
 			macro.TokensPerUniqueRelevantFact += m.TokensPerUniqueRelevantFact
+			macro.MedianReplyChars += m.MedianReplyChars
 			macro.PreviewSignalHitRate += m.PreviewSignalHitRate
 			macroCats++
 		}
@@ -424,6 +492,7 @@ func runEvalSuite(t *testing.T, s *Store, byID map[int64]evalCorpusDoc, qs evalQ
 		macro.NDCGAt10 = round4(macro.NDCGAt10 / mf)
 		macro.UniqueTopicRatioAt5 = round4(macro.UniqueTopicRatioAt5 / mf)
 		macro.TokensPerUniqueRelevantFact = round4(macro.TokensPerUniqueRelevantFact / mf)
+		macro.MedianReplyChars = round4(macro.MedianReplyChars / mf)
 		macro.PreviewSignalHitRate = round4(macro.PreviewSignalHitRate / mf)
 	}
 
@@ -564,16 +633,27 @@ func evaluateContextMetrics(t *testing.T, s *Store, byID map[int64]evalCorpusDoc
 	}
 }
 
-func assertNoEvalRegression(t *testing.T, baseline, current evalScorecard) {
-	t.Helper()
+func evalRegressions(baseline, current evalScorecard) []string {
+	var regressions []string
 	checkMin := func(label string, base, got float64) {
 		if got+1e-9 < base-evalTolerance {
-			t.Errorf("regression in %s: got %.4f, baseline %.4f (tol %.2f)", label, got, base, evalTolerance)
+			regressions = append(regressions, fmt.Sprintf("regression in %s: got %.4f, baseline %.4f (tol %.2f)", label, got, base, evalTolerance))
 		}
 	}
 	checkMax := func(label string, base, got float64) {
 		if got-1e-9 > base+evalTolerance {
-			t.Errorf("regression in %s: got %.4f, baseline %.4f (tol %.2f)", label, got, base, evalTolerance)
+			regressions = append(regressions, fmt.Sprintf("regression in %s: got %.4f, baseline %.4f (tol %.2f)", label, got, base, evalTolerance))
+		}
+	}
+	checkMaxBudget := func(label string, base, got float64) {
+		if base <= 0 {
+			if got > 0 {
+				regressions = append(regressions, fmt.Sprintf("token budget regression in %s: got %.4f, baseline %.4f", label, got, base))
+			}
+			return
+		}
+		if got > base*(1.0+evalTokenBudgetTolerance)+1e-9 {
+			regressions = append(regressions, fmt.Sprintf("token budget regression in %s: got %.4f, baseline %.4f (tol +%.0f%%)", label, got, base, evalTokenBudgetTolerance*100))
 		}
 	}
 
@@ -587,11 +667,12 @@ func assertNoEvalRegression(t *testing.T, baseline, current evalScorecard) {
 		b := baseline.Categories[name]
 		c, ok := current.Categories[name]
 		if !ok {
-			t.Errorf("missing category %q in current scorecard", name)
+			regressions = append(regressions, fmt.Sprintf("missing category %q in current scorecard", name))
 			continue
 		}
 		if name == "negative_unanswerable" {
 			checkMax(name+".false_positive_rate", b.FalsePositiveRate, c.FalsePositiveRate)
+			checkMaxBudget(name+".median_reply_chars", b.MedianReplyChars, c.MedianReplyChars)
 			continue
 		}
 		checkMin(name+".recall_at_1", b.RecallAt1, c.RecallAt1)
@@ -601,8 +682,12 @@ func assertNoEvalRegression(t *testing.T, baseline, current evalScorecard) {
 		checkMin(name+".ndcg_at_10", b.NDCGAt10, c.NDCGAt10)
 		checkMin(name+".unique_topic_ratio_at_5", b.UniqueTopicRatioAt5, c.UniqueTopicRatioAt5)
 		checkMin(name+".preview_signal_hit_rate", b.PreviewSignalHitRate, c.PreviewSignalHitRate)
+		checkMaxBudget(name+".tokens_per_unique_relevant_fact", b.TokensPerUniqueRelevantFact, c.TokensPerUniqueRelevantFact)
+		checkMaxBudget(name+".median_reply_chars", b.MedianReplyChars, c.MedianReplyChars)
 	}
 
+	checkMaxBudget("macro_answerable.tokens_per_unique_relevant_fact", baseline.MacroAnswerable.TokensPerUniqueRelevantFact, current.MacroAnswerable.TokensPerUniqueRelevantFact)
+	checkMaxBudget("macro_answerable.median_reply_chars", baseline.MacroAnswerable.MedianReplyChars, current.MacroAnswerable.MedianReplyChars)
 	checkMax("stale_leakage_rate", baseline.StaleLeakageRate, current.StaleLeakageRate)
 
 	for _, lang := range []string{"all", "en", "es"} {
@@ -616,6 +701,16 @@ func assertNoEvalRegression(t *testing.T, baseline, current evalScorecard) {
 
 	checkMin("context.direct_id_rate", baseline.Context.DirectIDRate, current.Context.DirectIDRate)
 	checkMin("context.preview_signal_hit_rate", baseline.Context.PreviewSignalHitRate, current.Context.PreviewSignalHitRate)
+	checkMaxBudget("context.est_tokens", baseline.Context.EstTokens, current.Context.EstTokens)
+	checkMaxBudget("context.bytes", float64(baseline.Context.Bytes), float64(current.Context.Bytes))
+	return regressions
+}
+
+func assertNoEvalRegression(t *testing.T, baseline, current evalScorecard) {
+	t.Helper()
+	for _, msg := range evalRegressions(baseline, current) {
+		t.Error(msg)
+	}
 }
 
 func logEvalScorecard(t *testing.T, sc evalScorecard) {
@@ -627,21 +722,21 @@ func logEvalScorecard(t *testing.T, sc evalScorecard) {
 	sort.Strings(catNames)
 
 	t.Logf("Eval Scorecard (%d corpus docs):", sc.CorpusDocs)
-	t.Logf("  %-22s %3s %6s %6s %6s %6s %6s %6s %7s %6s", "category", "n", "R@1", "R@5", "R@10", "MRR10", "nDCG10", "Uniq@5", "Tok/RF", "SigHit")
+	t.Logf("  %-22s %3s %6s %6s %6s %6s %6s %6s %7s %8s %6s", "category", "n", "R@1", "R@5", "R@10", "MRR10", "nDCG10", "Uniq@5", "Tok/RF", "MedChr", "SigHit")
 	for _, name := range catNames {
 		m := sc.Categories[name]
 		if name == "negative_unanswerable" {
-			t.Logf("  %-22s %3d FPR=%.4f", name, m.Queries, m.FalsePositiveRate)
+			t.Logf("  %-22s %3d FPR=%.4f MedChr=%.2f", name, m.Queries, m.FalsePositiveRate, m.MedianReplyChars)
 			continue
 		}
-		t.Logf("  %-22s %3d %6.4f %6.4f %6.4f %6.4f %6.4f %6.4f %7.2f %6.4f",
+		t.Logf("  %-22s %3d %6.4f %6.4f %6.4f %6.4f %6.4f %6.4f %7.2f %8.2f %6.4f",
 			name, m.Queries, m.RecallAt1, m.RecallAt5, m.RecallAt10, m.MRRAt10, m.NDCGAt10,
-			m.UniqueTopicRatioAt5, m.TokensPerUniqueRelevantFact, m.PreviewSignalHitRate)
+			m.UniqueTopicRatioAt5, m.TokensPerUniqueRelevantFact, m.MedianReplyChars, m.PreviewSignalHitRate)
 	}
 	ma := sc.MacroAnswerable
-	t.Logf("  %-22s %3d %6.4f %6.4f %6.4f %6.4f %6.4f %6.4f %7.2f %6.4f",
+	t.Logf("  %-22s %3d %6.4f %6.4f %6.4f %6.4f %6.4f %6.4f %7.2f %8.2f %6.4f",
 		"MACRO_ANSWERABLE", ma.Queries, ma.RecallAt1, ma.RecallAt5, ma.RecallAt10, ma.MRRAt10, ma.NDCGAt10,
-		ma.UniqueTopicRatioAt5, ma.TokensPerUniqueRelevantFact, ma.PreviewSignalHitRate)
+		ma.UniqueTopicRatioAt5, ma.TokensPerUniqueRelevantFact, ma.MedianReplyChars, ma.PreviewSignalHitRate)
 	t.Logf("  stale_leakage_rate=%.4f", sc.StaleLeakageRate)
 	for _, k := range []string{"all", "en", "es"} {
 		cm := sc.CandidateRelevance[k]

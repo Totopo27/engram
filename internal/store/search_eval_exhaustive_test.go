@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"math"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -231,6 +232,17 @@ func TestSearchEvalFixtures_DeepAdversarialIntegrity(t *testing.T) {
 		if pos == 0 {
 			t.Errorf("answerable query %s has zero positive relevance entries", q.ID)
 		}
+		if q.Category == "synonym_paraphrase" || q.Category == "cross_lingual_en_es" {
+			for docID, g := range q.Relevance {
+				if g <= 0 {
+					continue
+				}
+				doc := docByID[docID]
+				if run := maxConsecutiveSharedWords(q.Query, doc.Title+" "+doc.Content); run >= 4 {
+					t.Errorf("query %s (%s) shares %d consecutive words with gold doc %s (max allowed: 3)", q.ID, q.Category, run, docID)
+				}
+			}
+		}
 	}
 
 	pIDs := make(map[string]bool, len(qs.CandidatePairs))
@@ -288,9 +300,12 @@ func TestSearchEvalScorecard_MathematicalInvariantsAndBaselineExactParity(t *tes
 		}
 	}
 
-	var macroR1, macroR5, macroR10, macroMRR, macroNDCG float64
+	var macroR1, macroR5, macroR10, macroMRR, macroNDCG, macroTokRF, macroMedChr float64
 	answerableCats := 0
 	for name, m := range sc.Categories {
+		if m.MedianReplyChars < 0 {
+			t.Errorf("%s.median_reply_chars negative: %.4f", name, m.MedianReplyChars)
+		}
 		if name == "negative_unanswerable" {
 			checkUnit(name+".FPR", m.FalsePositiveRate)
 			continue
@@ -305,6 +320,8 @@ func TestSearchEvalScorecard_MathematicalInvariantsAndBaselineExactParity(t *tes
 		macroR10 += m.RecallAt10
 		macroMRR += m.MRRAt10
 		macroNDCG += m.NDCGAt10
+		macroTokRF += m.TokensPerUniqueRelevantFact
+		macroMedChr += m.MedianReplyChars
 		answerableCats++
 	}
 	mf := float64(answerableCats)
@@ -314,7 +331,9 @@ func TestSearchEvalScorecard_MathematicalInvariantsAndBaselineExactParity(t *tes
 		math.Abs(ma.RecallAt5-macroR5/mf) > 0.0002 ||
 		math.Abs(ma.RecallAt10-macroR10/mf) > 0.0002 ||
 		math.Abs(ma.MRRAt10-macroMRR/mf) > 0.0002 ||
-		math.Abs(ma.NDCGAt10-macroNDCG/mf) > 0.0002 {
+		math.Abs(ma.NDCGAt10-macroNDCG/mf) > 0.0002 ||
+		math.Abs(ma.TokensPerUniqueRelevantFact-macroTokRF/mf) > 0.0002 ||
+		math.Abs(ma.MedianReplyChars-macroMedChr/mf) > 0.0002 {
 		t.Errorf("MACRO_ANSWERABLE mismatch against recomputed category mean: %+v", ma)
 	}
 	checkUnit("stale_leakage_rate", sc.StaleLeakageRate)
@@ -362,5 +381,231 @@ func TestSearchEvalHarness_ConcurrentDeterminismRace(t *testing.T) {
 		if results[i] != results[0] {
 			t.Fatalf("goroutine %d scorecard differed from goroutine 0", i)
 		}
+	}
+}
+
+func TestSearchEvalMetrics_MedianAndNGramLeakage(t *testing.T) {
+	t.Run("medianFloat64", func(t *testing.T) {
+		cases := []struct {
+			name string
+			in   []int
+			want float64
+		}{
+			{"empty", nil, 0},
+			{"single", []int{42}, 42},
+			{"odd_unsorted", []int{30, 10, 50, 20, 40}, 30},
+			{"even_unsorted_midpoint", []int{40, 10, 21, 12}, 16.5},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				orig := slices.Clone(tc.in)
+				got := medianFloat64(tc.in)
+				if math.Abs(got-tc.want) > 1e-9 {
+					t.Errorf("medianFloat64(%v) = %.4f, want %.4f", orig, got, tc.want)
+				}
+				if !slices.Equal(tc.in, orig) {
+					t.Errorf("medianFloat64 mutated input slice: got %v, want %v", tc.in, orig)
+				}
+			})
+		}
+	})
+
+	t.Run("maxConsecutiveSharedWords", func(t *testing.T) {
+		cases := []struct {
+			name  string
+			query string
+			doc   string
+			want  int
+		}{
+			{"disjoint", "cache eviction policy", "Redis invalidation strategy", 0},
+			{"scattered_single_words", "alpha beta gamma", "alpha one beta two gamma", 1},
+			{"punctuation_splits_version_and_hyphen", "release 1.4.0 no-arg", "release 1 4 0 no arg", 6},
+			{"punctuation_breaks_false_join", "1.4.0 no-arg", "140 noarg", 0},
+			{"three_consecutive_words", "single writer sqlite lease", "use single writer sqlite locks", 3},
+			{"four_consecutive_words", "single writer sqlite lease", "guard single writer sqlite lease rows", 4},
+			{"spanish_diacritics_and_case", "Invalidación de Caché", "estrategia: invalidación de caché en pagos", 3},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				if got := maxConsecutiveSharedWords(tc.query, tc.doc); got != tc.want {
+					t.Errorf("maxConsecutiveSharedWords(%q, %q) = %d, want %d", tc.query, tc.doc, got, tc.want)
+				}
+			})
+		}
+	})
+}
+
+func TestSearchEvalRegressionGates_TokenBudgetAndMetrics(t *testing.T) {
+	baseScorecard := func() evalScorecard {
+		return evalScorecard{
+			SchemaVersion: 1,
+			CorpusDocs:    10,
+			Categories: map[string]evalCategoryMetrics{
+				"synonym_paraphrase": {
+					Queries:                     2,
+					RecallAt1:                   0.5,
+					RecallAt5:                   1.0,
+					RecallAt10:                  1.0,
+					MRRAt10:                     0.75,
+					NDCGAt10:                    0.8,
+					UniqueTopicRatioAt5:         0.9,
+					TokensPerUniqueRelevantFact: 100.0,
+					MedianReplyChars:            500.0,
+					PreviewSignalHitRate:        0.5,
+				},
+				"negative_unanswerable": {
+					Queries:           2,
+					FalsePositiveRate: 0.2,
+					MedianReplyChars:  200.0,
+				},
+			},
+			MacroAnswerable: evalCategoryMetrics{
+				Queries:                     2,
+				TokensPerUniqueRelevantFact: 100.0,
+				MedianReplyChars:            500.0,
+			},
+			StaleLeakageRate: 0.1,
+			CandidateRelevance: map[string]evalCandidateMetrics{
+				"all": {Pairs: 4, F1: 0.8},
+			},
+			Context: evalContextMetrics{
+				Bytes:                4000,
+				EstTokens:            1000.0,
+				DirectIDRate:         0.5,
+				PreviewSignalHitRate: 0.5,
+			},
+		}
+	}
+	cloneScorecard := func(src evalScorecard) evalScorecard {
+		dst := src
+		dst.Categories = make(map[string]evalCategoryMetrics, len(src.Categories))
+		for k, v := range src.Categories {
+			dst.Categories[k] = v
+		}
+		dst.CandidateRelevance = make(map[string]evalCandidateMetrics, len(src.CandidateRelevance))
+		for k, v := range src.CandidateRelevance {
+			dst.CandidateRelevance[k] = v
+		}
+		return dst
+	}
+
+	cases := []struct {
+		name      string
+		setup     func(base, cur *evalScorecard)
+		wantCount int
+		wantSub   []string
+	}{
+		{
+			name:      "identical_scorecard_passes",
+			setup:     func(_, _ *evalScorecard) {},
+			wantCount: 0,
+		},
+		{
+			name: "budget_within_10pct_passes",
+			setup: func(_, cur *evalScorecard) {
+				m := cur.Categories["synonym_paraphrase"]
+				m.TokensPerUniqueRelevantFact = 105.0
+				m.MedianReplyChars = 525.0
+				cur.Categories["synonym_paraphrase"] = m
+				neg := cur.Categories["negative_unanswerable"]
+				neg.MedianReplyChars = 210.0
+				cur.Categories["negative_unanswerable"] = neg
+				cur.MacroAnswerable.TokensPerUniqueRelevantFact = 105.0
+				cur.MacroAnswerable.MedianReplyChars = 525.0
+				cur.Context.EstTokens = 1050.0
+				cur.Context.Bytes = 4200
+			},
+			wantCount: 0,
+		},
+		{
+			name: "category_tokens_per_rf_regression",
+			setup: func(_, cur *evalScorecard) {
+				m := cur.Categories["synonym_paraphrase"]
+				m.TokensPerUniqueRelevantFact = 111.0
+				cur.Categories["synonym_paraphrase"] = m
+			},
+			wantCount: 1,
+			wantSub:   []string{"synonym_paraphrase.tokens_per_unique_relevant_fact"},
+		},
+		{
+			name: "category_median_reply_chars_regression",
+			setup: func(_, cur *evalScorecard) {
+				m := cur.Categories["synonym_paraphrase"]
+				m.MedianReplyChars = 551.0
+				cur.Categories["synonym_paraphrase"] = m
+			},
+			wantCount: 1,
+			wantSub:   []string{"synonym_paraphrase.median_reply_chars"},
+		},
+		{
+			name: "negative_median_reply_chars_regression",
+			setup: func(_, cur *evalScorecard) {
+				neg := cur.Categories["negative_unanswerable"]
+				neg.MedianReplyChars = 221.0
+				cur.Categories["negative_unanswerable"] = neg
+			},
+			wantCount: 1,
+			wantSub:   []string{"negative_unanswerable.median_reply_chars"},
+		},
+		{
+			name: "macro_budget_regressions",
+			setup: func(_, cur *evalScorecard) {
+				cur.MacroAnswerable.TokensPerUniqueRelevantFact = 111.0
+				cur.MacroAnswerable.MedianReplyChars = 551.0
+			},
+			wantCount: 2,
+			wantSub:   []string{"macro_answerable.tokens_per_unique_relevant_fact", "macro_answerable.median_reply_chars"},
+		},
+		{
+			name: "context_budget_regressions",
+			setup: func(_, cur *evalScorecard) {
+				cur.Context.EstTokens = 1101.0
+				cur.Context.Bytes = 4401
+			},
+			wantCount: 2,
+			wantSub:   []string{"context.est_tokens", "context.bytes"},
+		},
+		{
+			name: "zero_baseline_budget_rejects_nonzero",
+			setup: func(base, cur *evalScorecard) {
+				negBase := base.Categories["negative_unanswerable"]
+				negBase.MedianReplyChars = 0
+				base.Categories["negative_unanswerable"] = negBase
+				negCur := cur.Categories["negative_unanswerable"]
+				negCur.MedianReplyChars = 10
+				cur.Categories["negative_unanswerable"] = negCur
+			},
+			wantCount: 1,
+			wantSub:   []string{"negative_unanswerable.median_reply_chars"},
+		},
+		{
+			name: "recall_and_mrr_drop_rejected",
+			setup: func(_, cur *evalScorecard) {
+				m := cur.Categories["synonym_paraphrase"]
+				m.RecallAt1 = 0.45
+				m.MRRAt10 = 0.70
+				cur.Categories["synonym_paraphrase"] = m
+			},
+			wantCount: 2,
+			wantSub:   []string{"synonym_paraphrase.recall_at_1", "synonym_paraphrase.mrr_at_10"},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			base := baseScorecard()
+			cur := cloneScorecard(base)
+			tc.setup(&base, &cur)
+			got := evalRegressions(base, cur)
+			if len(got) != tc.wantCount {
+				t.Fatalf("got %d regressions %v, want %d", len(got), got, tc.wantCount)
+			}
+			joined := strings.Join(got, "\n")
+			for _, sub := range tc.wantSub {
+				if !strings.Contains(joined, sub) {
+					t.Errorf("expected regression containing %q, got:\n%s", sub, joined)
+				}
+			}
+		})
 	}
 }
