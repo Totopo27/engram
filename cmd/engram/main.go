@@ -40,6 +40,7 @@ import (
 	"github.com/Gentleman-Programming/engram/v3/internal/mcp"
 	"github.com/Gentleman-Programming/engram/v3/internal/obsidian"
 	"github.com/Gentleman-Programming/engram/v3/internal/project"
+	"github.com/Gentleman-Programming/engram/v3/internal/secrets"
 	"github.com/Gentleman-Programming/engram/v3/internal/server"
 	"github.com/Gentleman-Programming/engram/v3/internal/setup"
 	"github.com/Gentleman-Programming/engram/v3/internal/store"
@@ -711,6 +712,11 @@ func markCloudSyncFailure(s *store.Store, targetKey string, syncErr error) {
 		return
 	}
 	message := cloudSyncFailureMessage(syncguidance.ProjectFromTargetKey(targetKey), syncErr)
+	var secretBlocked *engramsync.SecretEgressBlockedError
+	if errors.As(syncErr, &secretBlocked) {
+		_ = s.MarkSyncBlocked(targetKey, constants.ReasonSecretEgressBlocked, message)
+		return
+	}
 	var statusErr *remote.HTTPStatusError
 	if errors.As(syncErr, &statusErr) {
 		switch {
@@ -906,6 +912,8 @@ func main() {
 		cmdConflicts(cfg)
 	case "doctor":
 		cmdDoctor(cfg)
+	case "scrub":
+		cmdScrub(cfg)
 	case "context":
 		cmdContext(cfg)
 	case "stats":
@@ -945,7 +953,7 @@ func shouldCheckForUpdates(args []string) bool {
 	}
 	command := strings.ToLower(strings.TrimSpace(args[0]))
 	switch command {
-	case "mcp", "serve", "run", "ps", "stop", "logs", "restart", "protocol-mode", "tui", "doctor", "version", "--version", "-v", "help", "--help", "-h", "init", "hook":
+	case "mcp", "serve", "run", "ps", "stop", "logs", "restart", "protocol-mode", "tui", "doctor", "scrub", "version", "--version", "-v", "help", "--help", "-h", "init", "hook":
 		return false
 	case "cloud":
 		return len(args) < 2 || strings.ToLower(strings.TrimSpace(args[1])) != "serve"
@@ -964,6 +972,14 @@ func handleConfigFreeCommand(args []string) bool {
 	case "help", "--help", "-h":
 		printUsage()
 		return true
+	case "scrub":
+		if len(args) >= 2 {
+			subcommand := strings.ToLower(strings.TrimSpace(args[1]))
+			if subcommand == "--help" || subcommand == "-h" || subcommand == "help" {
+				printScrubUsage()
+				return true
+			}
+		}
 	case "cloud":
 		if len(args) >= 2 {
 			subcommand := strings.ToLower(strings.TrimSpace(args[1]))
@@ -1292,8 +1308,14 @@ func tryStartAutosync(ctx context.Context, s *store.Store, cfg store.Config) (au
 		log.Printf("[autosync] ERROR: invalid server URL %q: %v; autosync disabled", serverURL, err)
 		return nil, nil
 	}
+	secretScanner, err := secrets.ScannerFromEnv()
+	if err != nil {
+		log.Printf("[autosync] ERROR: secret scanner misconfigured: %v; autosync disabled", err)
+		return nil, nil
+	}
 	transport := &mutationTransportAdapter{remote: remoteMT}
 	mgrCfg := autosync.DefaultConfig()
+	mgrCfg.SecretScanner = secretScanner
 	// BR2-3: Call newAutosyncManager (injectable) instead of autosync.New directly,
 	// so tests can stub the factory and avoid real goroutine/network side effects.
 	mgr := newAutosyncManager(s, transport, mgrCfg)
@@ -2646,6 +2668,13 @@ func cmdSync(cfg store.Config) {
 	if !cloudEnabled && !includePrompts {
 		fmt.Println("Prompts excluded from Git sync (use --include-prompts to intentionally share them).")
 	}
+	secretScanner, err := secrets.ScannerFromEnv()
+	if err != nil {
+		fatal(fmt.Errorf("sync secret scanner: %w", err))
+		return
+	}
+	sy.WithSecretScanner(secretScanner)
+
 	var result *engramsync.SyncResult
 	if includePrompts {
 		result, err = syncExportWithPrompts(sy, username, project)
@@ -2653,6 +2682,15 @@ func cmdSync(cfg store.Config) {
 		result, err = syncExport(sy, username, project)
 	}
 	if err != nil {
+		var secretBlocked *engramsync.SecretEgressBlockedError
+		if errors.As(err, &secretBlocked) {
+			if cloudEnabled {
+				markCloudSyncFailure(s, cloudTargetKey, err)
+			}
+			fmt.Fprintln(os.Stderr, err)
+			exitFunc(2)
+			return
+		}
 		if cloudEnabled {
 			markCloudSyncFailure(s, cloudTargetKey, err)
 			fatal(errors.New(cloudSyncFailureMessage(project, err)))
@@ -2660,6 +2698,21 @@ func cmdSync(cfg store.Config) {
 		fatal(err)
 	}
 	markCloudSyncOutcome()
+
+	if heldTotal := result.HeldSessions + result.HeldObservations + result.HeldPrompts + result.HeldMutations; heldTotal > 0 {
+		dets := strings.Join(result.HeldDetectors, ", ")
+		if dets == "" {
+			dets = "unknown"
+		}
+		if cloudEnabled {
+			_ = s.MarkSyncBlocked(cloudTargetKey, constants.ReasonSecretEgressBlocked, fmt.Sprintf("held %d record(s) matching secret detectors (%s)", heldTotal, dets))
+		}
+		fmt.Fprintf(
+			os.Stderr,
+			"Warning: secret egress gate held back %d session(s), %d observation(s), %d prompt(s), %d mutation(s) (detectors: %s).\nRun 'engram scrub' to inspect or 'engram scrub --apply' to redact local secrets.\n",
+			result.HeldSessions, result.HeldObservations, result.HeldPrompts, result.HeldMutations, dets,
+		)
+	}
 
 	if result.IsEmpty {
 		if doAll {
@@ -4215,6 +4268,8 @@ Commands:
   doctor             Run read-only operational diagnostics [--json] [--project P] [--check CODE]
                        repair --project P --check CODE (--plan|--dry-run|--apply)
                        repair mutates state: only --apply writes.
+  scrub              Scan local SQLite storage for secrets [--project PROJECT] [--apply] [--drop-unredactable] [--json]
+                       Dry run by default; --apply redacts plaintext findings, rebuilds FTS5, and VACUUMs.
   context [project] [--project PROJECT|--all] [--scope SCOPE] [--older-history]
                      Show recent context from previous sessions
   stats [--project PROJECT|--all]
@@ -4306,6 +4361,14 @@ Environment:
   ENGRAM_NO_UPDATE_CHECK
                      Set to 1 to disable GitHub release update checks for every caller,
                      including the TUI; true, yes, and on are also accepted.
+  ENGRAM_SECRET_SCANNER
+                     Secret scanner backend for sync/autosync/cloud/scrub: builtin (default),
+                     trufflehog, or gitleaks. Unknown or failing scanners fail closed.
+  ENGRAM_SECRET_SCANNER_BIN
+                     Optional explicit binary path for trufflehog or gitleaks.
+  ENGRAM_CLOUD_SECRET_SCAN
+                     Cloud serve ingress secret scanning (default: enabled). Set to 0/false
+                     to explicitly disable ingress scanning on engram cloud serve.
   ENGRAM_CLOUD_AUTOSYNC
                      Set to 1 to enable background autosync; also requires
                      ENGRAM_CLOUD_TOKEN and ENGRAM_CLOUD_SERVER

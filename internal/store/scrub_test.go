@@ -1,0 +1,509 @@
+package store
+
+import (
+	"bytes"
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/Gentleman-Programming/engram/v3/internal/secrets"
+)
+
+type scrubFailingScanner struct {
+	failAfter int
+	calls     int
+	inner     secrets.Scanner
+	err       error
+}
+
+func (f *scrubFailingScanner) Scan(ctx context.Context, text string) ([]secrets.Finding, error) {
+	f.calls++
+	if f.calls > f.failAfter {
+		return nil, f.err
+	}
+	return f.inner.Scan(ctx, text)
+}
+
+func scrubSyntheticAWS() string { return "AKIA" + "9X8Y7Z6W5V4U3T2S" }
+func scrubSyntheticGH() string  { return "ghp_" + "aB3dE5fG7hI9jK1lM3nO5pQ7rS9tU1vW3xY5" }
+
+func TestScrubSecrets_DryRunAndApplyAcrossTables(t *testing.T) {
+	secret := scrubSyntheticAWS()
+	s := newTestStore(t)
+
+	if err := s.CreateSession("s-scrub", "proj-a", "/tmp/proj-a"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.EndSession("s-scrub", "Session summary leaked "+secret); err != nil {
+		t.Fatal(err)
+	}
+
+	obsID, err := s.AddObservation(AddObservationParams{
+		SessionID: "s-scrub",
+		Type:      "config",
+		Title:     "Config " + secret,
+		Content:   "AWS_ACCESS_KEY_ID=" + secret,
+		Project:   "proj-a",
+		Scope:     "project",
+		TopicKey:  "aws/config",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Seed reserved embedding metadata and pinned flag to confirm scrub clears embeddings while preserving lifecycle metadata.
+	if _, err := s.db.Exec(
+		`UPDATE observations SET embedding = X'01020304', embedding_model = 'bge-small', embedding_created_at = '2026-01-01T00:00:00Z', pinned = 1 WHERE id = ?`,
+		obsID,
+	); err != nil {
+		t.Fatal(err)
+	}
+
+	// Capture an observation_versions row containing the secret via direct update.
+	if _, err := s.db.Exec(
+		`INSERT INTO observation_versions (observation_id, title, content, version) VALUES (?, ?, ?, 1)`,
+		obsID, "Old title "+secret, "Old content "+secret,
+	); err != nil {
+		t.Fatal(err)
+	}
+
+	// Soft-deleted observation must still be scrubbed.
+	deletedObsID, err := s.AddObservation(AddObservationParams{
+		SessionID: "s-scrub",
+		Type:      "note",
+		Title:     "Deleted secret note",
+		Content:   "Deleted body " + secret,
+		Project:   "proj-a",
+		Scope:     "project",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.db.Exec(`UPDATE observations SET deleted_at = datetime('now') WHERE id = ?`, deletedObsID); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := s.AddPrompt(AddPromptParams{
+		SessionID: "s-scrub",
+		Content:   "Use token " + secret,
+		Project:   "proj-a",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Relation row with secret in reason and evidence.
+	var syncID string
+	if err := s.db.QueryRow(`SELECT sync_id FROM observations WHERE id = ?`, obsID).Scan(&syncID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.db.Exec(
+		`INSERT INTO memory_relations (sync_id, source_id, target_id, relation, reason, evidence, judgment_status)
+		 VALUES ('rel-scrub-1', ?, ?, 'supersedes', ?, ?, 'confirmed')`,
+		syncID, syncID, "reason "+secret, "evidence "+secret,
+	); err != nil {
+		t.Fatal(err)
+	}
+
+	// Both pending and acked sync_mutations rows must be scrubbed.
+	if _, err := s.db.Exec(`INSERT OR IGNORE INTO sync_state (target_key, lifecycle, reason_code, reason_message) VALUES ('cloud:proj-a', 'blocked', 'secret_egress_blocked', 'held 1 record')`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.db.Exec(
+		`INSERT INTO sync_mutations (target_key, entity, entity_key, op, payload, project, acked_at)
+		 VALUES ('cloud:proj-a', 'observation', 'obs-pending', 'upsert', ?, 'proj-a', NULL)`,
+		`{"content":"pending ` + secret + `"}`,
+	); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.db.Exec(
+		`INSERT INTO sync_mutations (target_key, entity, entity_key, op, payload, project, acked_at)
+		 VALUES ('cloud:proj-a', 'observation', 'obs-acked', 'upsert', ?, 'proj-a', datetime('now'))`,
+		`{"content":"acked ` + secret + `"}`,
+	); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.db.Exec(
+		`INSERT INTO sync_apply_deferred (sync_id, entity, payload, project, apply_status)
+		 VALUES ('def-scrub-1', 'observation', ?, 'proj-a', 'deferred')`,
+		`{"content":"deferred ` + secret + `"}`,
+	); err != nil {
+		t.Fatal(err)
+	}
+
+	// Other project must remain untouched when filtering by proj-a.
+	if err := s.CreateSession("s-other", "proj-b", "/tmp/proj-b"); err != nil {
+		t.Fatal(err)
+	}
+	otherObsID, err := s.AddObservation(AddObservationParams{
+		SessionID: "s-other",
+		Type:      "config",
+		Title:     "Other project secret",
+		Content:   "KEY=" + secret,
+		Project:   "proj-b",
+		Scope:     "project",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	scanner := secrets.NewBuiltinScanner()
+
+	// 1. Dry-run finds everything in proj-a without mutating DB or vacuuming.
+	dry, err := s.ScrubSecrets(context.Background(), scanner, ScrubOptions{Project: "proj-a", Apply: false})
+	if err != nil {
+		t.Fatalf("dry-run ScrubSecrets: %v", err)
+	}
+	if dry.Applied || dry.Vacuumed {
+		t.Fatalf("dry-run mutated flags: %+v", dry)
+	}
+	if dry.RedactedObservations != 2 || dry.RedactedVersions != 1 || dry.RedactedSessions != 1 ||
+		dry.RedactedPrompts != 1 || dry.RedactedRelations != 1 || dry.RedactedMutations != 2 || dry.RedactedDeferred != 1 {
+		t.Fatalf("unexpected dry-run counts: %+v", dry)
+	}
+	var stillDirty string
+	if err := s.db.QueryRow(`SELECT content FROM observations WHERE id = ?`, obsID).Scan(&stillDirty); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(stillDirty, secret) {
+		t.Fatalf("dry-run mutated observation content: %q", stillDirty)
+	}
+
+	// 2. Apply mode scrubs all proj-a rows, clears embeddings, rebuilds FTS5, clears sync_state, leaves proj-b intact.
+	applied, err := s.ScrubSecrets(context.Background(), scanner, ScrubOptions{Project: "proj-a", Apply: true})
+	if err != nil {
+		t.Fatalf("apply ScrubSecrets: %v", err)
+	}
+	if !applied.Applied || !applied.Vacuumed {
+		t.Fatalf("expected Applied=true Vacuumed=true, got %+v", applied)
+	}
+	reportJSON, err := json.Marshal(applied)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(reportJSON), secret) {
+		t.Fatalf("ScrubReport leaked raw secret: %s", reportJSON)
+	}
+
+	var (
+		gotTitle, gotContent, gotHash string
+		gotEmb                        []byte
+		gotEmbModel, gotEmbCreated    *string
+		gotTopicKey, gotScope         string
+		gotPinned                     bool
+	)
+	if err := s.db.QueryRow(
+		`SELECT title, content, normalized_hash, embedding, embedding_model, embedding_created_at, topic_key, scope, pinned
+		 FROM observations WHERE id = ?`, obsID,
+	).Scan(&gotTitle, &gotContent, &gotHash, &gotEmb, &gotEmbModel, &gotEmbCreated, &gotTopicKey, &gotScope, &gotPinned); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(gotTitle, secret) || strings.Contains(gotContent, secret) {
+		t.Fatalf("observation still contains secret: title=%q content=%q", gotTitle, gotContent)
+	}
+	if gotHash != hashNormalized(gotContent) {
+		t.Fatalf("normalized_hash not recomputed: got=%q want=%q", gotHash, hashNormalized(gotContent))
+	}
+	if gotEmb != nil || gotEmbModel != nil || gotEmbCreated != nil {
+		t.Fatalf("expected embedding columns cleared, got len=%d model=%v created=%v", len(gotEmb), gotEmbModel, gotEmbCreated)
+	}
+	if gotTopicKey != "aws/config" || gotScope != "project" || !gotPinned {
+		t.Fatalf("metadata lost: topic=%q scope=%q pinned=%t", gotTopicKey, gotScope, gotPinned)
+	}
+
+	// Verify FTS5 no longer finds the secret in proj-a.
+	hits, err := s.Search(secret, SearchOptions{Project: "proj-a", Limit: 10})
+	if err != nil {
+		t.Fatalf("Search: %v", err)
+	}
+	if len(hits) != 0 {
+		t.Fatalf("expected 0 FTS observation hits for scrubbed secret, got %d", len(hits))
+	}
+	promptHits, err := s.SearchPrompts(secret, "proj-a", 10)
+	if err != nil {
+		t.Fatalf("SearchPrompts: %v", err)
+	}
+	if len(promptHits) != 0 {
+		t.Fatalf("expected 0 FTS prompt hits for scrubbed secret, got %d", len(promptHits))
+	}
+
+	// Verify soft-deleted observation was also scrubbed.
+	var delContent string
+	if err := s.db.QueryRow(`SELECT content FROM observations WHERE id = ?`, deletedObsID).Scan(&delContent); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(delContent, secret) {
+		t.Fatalf("soft-deleted observation still contains secret: %q", delContent)
+	}
+
+	// Verify sync_state secret_egress_blocked cleared.
+	var reasonCode *string
+	if err := s.db.QueryRow(`SELECT reason_code FROM sync_state WHERE target_key = 'cloud:proj-a'`).Scan(&reasonCode); err != nil {
+		t.Fatal(err)
+	}
+	if reasonCode != nil {
+		t.Fatalf("expected sync_state reason_code cleared, got %q", *reasonCode)
+	}
+
+	// Verify proj-b was untouched.
+	var otherContent string
+	if err := s.db.QueryRow(`SELECT content FROM observations WHERE id = ?`, otherObsID).Scan(&otherContent); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(otherContent, secret) {
+		t.Fatalf("expected proj-b observation untouched, got %q", otherContent)
+	}
+}
+
+func TestScrubSecrets_UnredactableAndDrop(t *testing.T) {
+	rawSecret := scrubSyntheticGH()
+	encoded := base64.StdEncoding.EncodeToString([]byte(rawSecret))
+	s := newTestStore(t)
+
+	if err := s.CreateSession("s-enc", "proj-a", "/tmp/proj-a"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.EndSession("s-enc", "enc="+encoded); err != nil {
+		t.Fatal(err)
+	}
+	cleanObsID, err := s.AddObservation(AddObservationParams{
+		SessionID: "s-enc",
+		Type:      "decision",
+		Title:     "Clean child obs",
+		Content:   "Safe decision text.",
+		Project:   "proj-a",
+		Scope:     "project",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	dirtyObsID, err := s.AddObservation(AddObservationParams{
+		SessionID: "s-enc",
+		Type:      "config",
+		Title:     "Encoded secret",
+		Content:   "payload=" + encoded,
+		Project:   "proj-a",
+		Scope:     "project",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	dirtyPromptID, err := s.AddPrompt(AddPromptParams{
+		SessionID: "s-enc",
+		Content:   "payload=" + encoded,
+		Project:   "proj-a",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.db.Exec(`INSERT OR IGNORE INTO sync_state (target_key, lifecycle) VALUES ('cloud:proj-a', 'idle')`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.db.Exec(
+		`INSERT INTO sync_mutations (target_key, entity, entity_key, op, payload, project)
+		 VALUES ('cloud:proj-a', 'observation', 'obs-enc', 'upsert', ?, 'proj-a')`,
+		`{"content":"payload=` + encoded + `"}`,
+	); err != nil {
+		t.Fatal(err)
+	}
+
+	scanner := secrets.NewBuiltinScanner()
+
+	// Without DropUnredactable, records stay untouched and are reported without raw secrets.
+	rep, err := s.ScrubSecrets(context.Background(), scanner, ScrubOptions{Apply: true, DropUnredactable: false})
+	if err != nil {
+		t.Fatalf("ScrubSecrets apply without drop: %v", err)
+	}
+	if len(rep.Unredactable) < 4 {
+		t.Fatalf("expected unredactable items for session, obs, prompt, mutation; got %+v", rep.Unredactable)
+	}
+	repJSON, _ := json.Marshal(rep)
+	if strings.Contains(string(repJSON), rawSecret) || strings.Contains(string(repJSON), encoded) {
+		t.Fatalf("report leaked secret or encoded secret: %s", repJSON)
+	}
+
+	// With DropUnredactable, obs/prompt are deleted, session only nulls summary (keeping clean child obs FK intact), mutation is superseded.
+	dropped, err := s.ScrubSecrets(context.Background(), scanner, ScrubOptions{Apply: true, DropUnredactable: true})
+	if err != nil {
+		t.Fatalf("ScrubSecrets apply with drop: %v", err)
+	}
+	if dropped.DroppedUnredactable < 4 {
+		t.Fatalf("expected >=4 dropped unredactable items, got %+v", dropped)
+	}
+	if len(dropped.Unredactable) != 0 {
+		t.Fatalf("expected no remaining unredactable items, got %+v", dropped.Unredactable)
+	}
+
+	var cnt int
+	if err := s.db.QueryRow(`SELECT COUNT(*) FROM observations WHERE id = ?`, dirtyObsID).Scan(&cnt); err != nil {
+		t.Fatal(err)
+	}
+	if cnt != 0 {
+		t.Fatalf("expected dirty observation deleted, count=%d", cnt)
+	}
+	if err := s.db.QueryRow(`SELECT COUNT(*) FROM observations WHERE id = ?`, cleanObsID).Scan(&cnt); err != nil {
+		t.Fatal(err)
+	}
+	if cnt != 1 {
+		t.Fatalf("expected clean child observation preserved, count=%d", cnt)
+	}
+	if err := s.db.QueryRow(`SELECT COUNT(*) FROM user_prompts WHERE id = ?`, dirtyPromptID).Scan(&cnt); err != nil {
+		t.Fatal(err)
+	}
+	if cnt != 0 {
+		t.Fatalf("expected dirty prompt deleted, count=%d", cnt)
+	}
+	var sessSummary *string
+	if err := s.db.QueryRow(`SELECT summary FROM sessions WHERE id = 's-enc'`).Scan(&sessSummary); err != nil {
+		t.Fatal(err)
+	}
+	if sessSummary != nil {
+		t.Fatalf("expected session summary cleared to NULL, got %q", *sessSummary)
+	}
+	var disp, payload string
+	if err := s.db.QueryRow(`SELECT disposition, payload FROM sync_mutations WHERE entity_key = 'obs-enc'`).Scan(&disp, &payload); err != nil {
+		t.Fatal(err)
+	}
+	if disp != "superseded" || payload != "{}" {
+		t.Fatalf("expected mutation superseded with empty payload, got disposition=%q payload=%q", disp, payload)
+	}
+}
+
+func TestScrubSecrets_ScannerErrorRollsBackTransaction(t *testing.T) {
+	secret := scrubSyntheticAWS()
+	s := newTestStore(t)
+
+	if err := s.CreateSession("s-err", "proj-a", "/tmp/proj-a"); err != nil {
+		t.Fatal(err)
+	}
+	obs1, err := s.AddObservation(AddObservationParams{
+		SessionID: "s-err",
+		Type:      "config",
+		Title:     "First",
+		Content:   "first=" + secret,
+		Project:   "proj-a",
+		Scope:     "project",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	obs2, err := s.AddObservation(AddObservationParams{
+		SessionID: "s-err",
+		Type:      "config",
+		Title:     "Second",
+		Content:   "second=" + secret,
+		Project:   "proj-a",
+		Scope:     "project",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Allow first observation's title+content (2 scans) and fail on second observation.
+	failing := &scrubFailingScanner{
+		failAfter: 2,
+		inner:     secrets.NewBuiltinScanner(),
+		err:       errors.New("scanner boom"),
+	}
+	if _, err := s.ScrubSecrets(context.Background(), failing, ScrubOptions{Apply: true}); err == nil {
+		t.Fatal("expected error from failing scanner")
+	}
+
+	var c1, c2 string
+	if err := s.db.QueryRow(`SELECT content FROM observations WHERE id = ?`, obs1).Scan(&c1); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.db.QueryRow(`SELECT content FROM observations WHERE id = ?`, obs2).Scan(&c2); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(c1, secret) || !strings.Contains(c2, secret) {
+		t.Fatalf("expected full rollback on scanner error, got c1=%q c2=%q", c1, c2)
+	}
+}
+
+func TestScrubSecrets_ForensicDiskPurge(t *testing.T) {
+	secret := scrubSyntheticAWS()
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "engram.db")
+
+	s, err := New(Config{DataDir: dir})
+	if err != nil {
+		t.Fatalf("New store: %v", err)
+	}
+	if err := s.CreateSession("s-forensic", "proj-a", "/tmp/proj-a"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.EndSession("s-forensic", "summary "+secret); err != nil {
+		t.Fatal(err)
+	}
+	obsID, err := s.AddObservation(AddObservationParams{
+		SessionID: "s-forensic",
+		Type:      "config",
+		Title:     "Forensic",
+		Content:   "secret=" + secret,
+		Project:   "proj-a",
+		Scope:     "project",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.db.Exec(
+		`INSERT INTO observation_versions (observation_id, title, content, version) VALUES (?, 'ver', ?, 1)`,
+		obsID, "old="+secret,
+	); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.AddPrompt(AddPromptParams{
+		SessionID: "s-forensic",
+		Content:   "prompt=" + secret,
+		Project:   "proj-a",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.db.Exec(
+		`INSERT INTO sync_mutations (target_key, entity, entity_key, op, payload, project)
+		 VALUES ('cloud', 'observation', 'obs-f', 'upsert', ?, 'proj-a')`,
+		`{"content":"mut=` + secret + `"}`,
+	); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.db.Exec(`PRAGMA wal_checkpoint(TRUNCATE)`); err != nil {
+		t.Fatal(err)
+	}
+
+	preBytes, err := os.ReadFile(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Contains(preBytes, []byte(secret)) {
+		t.Fatal("precondition failed: expected raw secret bytes in engram.db before scrub")
+	}
+
+	report, err := s.ScrubSecrets(context.Background(), secrets.NewBuiltinScanner(), ScrubOptions{Apply: true})
+	if err != nil {
+		t.Fatalf("ScrubSecrets: %v", err)
+	}
+	if !report.Vacuumed {
+		t.Fatalf("expected Vacuumed=true, got %+v", report)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, name := range []string{"engram.db", "engram.db-wal", "engram.db-shm"} {
+		path := filepath.Join(dir, name)
+		data, err := os.ReadFile(path)
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			t.Fatalf("read %s: %v", name, err)
+		}
+		if bytes.Contains(data, []byte(secret)) {
+			t.Fatalf("raw secret bytes survived on disk in %s after scrub + VACUUM", name)
+		}
+	}
+}
