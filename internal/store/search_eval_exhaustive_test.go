@@ -29,14 +29,19 @@ func TestSearchEvalMetrics_NDCGMathAndBoundaries(t *testing.T) {
 	// Perfect graded order {3, 2, 1} => 1.0
 	assertNear("perfect_order", computeNDCGAtK([]SearchPreviewResult{{ID: 1}, {ID: 2}, {ID: 3}}, byID, rel, 10), 1.0)
 
+	gain := func(grade int) float64 {
+		v := (1 << grade) - 1
+		return float64(v)
+	}
+
 	// Reversed order {1, 2, 3}
-	dcgRev := (math.Pow(2, 1)-1)/math.Log2(2) + (math.Pow(2, 2)-1)/math.Log2(3) + (math.Pow(2, 3)-1)/math.Log2(4)
-	idcg := (math.Pow(2, 3)-1)/math.Log2(2) + (math.Pow(2, 2)-1)/math.Log2(3) + (math.Pow(2, 1)-1)/math.Log2(4)
+	dcgRev := gain(1)/math.Log2(2) + gain(2)/math.Log2(3) + gain(3)/math.Log2(4)
+	idcg := gain(3)/math.Log2(2) + gain(2)/math.Log2(3) + gain(1)/math.Log2(4)
 	assertNear("reversed_order", computeNDCGAtK([]SearchPreviewResult{{ID: 3}, {ID: 2}, {ID: 1}}, byID, rel, 10), dcgRev/idcg)
 
 	// Partial match {d4(0), d2(2)} at k=2
-	dcgPart := (math.Pow(2, 2) - 1) / math.Log2(3)
-	idcg2 := (math.Pow(2, 3)-1)/math.Log2(2) + (math.Pow(2, 2)-1)/math.Log2(3)
+	dcgPart := gain(2) / math.Log2(3)
+	idcg2 := gain(3)/math.Log2(2) + gain(2)/math.Log2(3)
 	assertNear("partial_k2", computeNDCGAtK([]SearchPreviewResult{{ID: 4}, {ID: 2}}, byID, rel, 2), dcgPart/idcg2)
 
 	// Boundaries
