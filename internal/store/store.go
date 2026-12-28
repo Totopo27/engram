@@ -6655,17 +6655,9 @@ func buildSearchPromptsFTSQuery(ftsQuery, project string, limit int) (string, []
 	return sqlQ, append(args, limit)
 }
 
-func buildSearchFTSQuery(ftsQuery string, shortTerms []string, opts SearchOptions, limit int) (string, []any) {
-	return buildSearchFTSQueryForQuery(ftsQuery, shortTerms, "", opts, limit)
-}
-
 func buildSearchFTSQueryForQuery(ftsQuery string, shortTerms []string, rawQuery string, opts SearchOptions, limit int) (string, []any) {
 	return buildSearchFTSQueryWithColumns(`o.id, ifnull(o.sync_id, '') as sync_id, o.session_id, o.type, o.title, o.content, o.tool_name, o.project,
 	       o.scope, o.org, o.topic_key, o.revision_count, o.duplicate_count, o.last_seen_at, o.review_after, o.pinned, o.created_at, o.updated_at, o.deleted_at, o.superseded_by_sync_id`, ftsQuery, shortTerms, rawQuery, opts, limit)
-}
-
-func buildSearchPreviewFTSQuery(ftsQuery string, shortTerms []string, opts SearchOptions, limit int) (string, []any) {
-	return buildSearchPreviewFTSQueryForQuery(ftsQuery, shortTerms, "", opts, limit)
 }
 
 func buildSearchPreviewFTSQueryForQuery(ftsQuery string, shortTerms []string, rawQuery string, opts SearchOptions, limit int) (string, []any) {
@@ -6929,12 +6921,6 @@ func trimSentencePunctuation(term string) string {
 		return term
 	}
 	return trimmed
-}
-
-// hasShortFTSTerm reports whether a query has a term trigram FTS5 cannot
-// match. Those terms use bounded, escaped LIKE conditions instead.
-func hasShortFTSTerm(query string) bool {
-	return slices.ContainsFunc(searchTerms(query), isShortFTSTerm)
 }
 
 // ftsDroppedMarks are the combining marks that FTS5 removes with
