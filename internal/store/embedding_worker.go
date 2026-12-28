@@ -211,16 +211,6 @@ func (w *EmbeddingWorker) Stop() {
 	w.mu.Unlock()
 }
 
-// Stats returns a snapshot of worker counters and health.
-func (w *EmbeddingWorker) Stats() EmbeddingWorkerStats {
-	if w == nil {
-		return EmbeddingWorkerStats{}
-	}
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	return w.stats
-}
-
 func stopAndDrainTimer(t *time.Timer) {
 	if t == nil {
 		return

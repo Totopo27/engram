@@ -57,7 +57,7 @@ func tryStartEmbeddingWorker(ctx context.Context, s *store.Store) func() {
 }
 
 func printEmbeddingsUsage(w io.Writer) {
-	fmt.Fprintln(w, `Usage:
+	_, _ = fmt.Fprintln(w, `Usage:
   engram embeddings backfill [--project PROJECT | --all] [--batch-size N]
 
 Options:
@@ -149,7 +149,7 @@ func runEmbeddingsCommand(cfg store.Config, args []string, stdout, stderr io.Wri
 	if err != nil {
 		return err
 	}
-	defer s.Close()
+	defer func() { _ = s.Close() }()
 
 	resolvedProject := ""
 	if !allProjects {
@@ -171,7 +171,7 @@ func runEmbeddingsCommand(cfg store.Config, args []string, stdout, stderr io.Wri
 	if resolvedProject != "" {
 		scopeLabel = fmt.Sprintf("project %q", resolvedProject)
 	}
-	fmt.Fprintf(stdout, "embeddings backfill (%s, model=%s, dims=%d): scanned=%d embedded=%d skipped=%d\n",
+	_, _ = fmt.Fprintf(stdout, "embeddings backfill (%s, model=%s, dims=%d): scanned=%d embedded=%d skipped=%d\n",
 		scopeLabel, res.Model, res.Dims, res.Scanned, res.Embedded, res.Skipped)
 	_ = stderr
 	return nil

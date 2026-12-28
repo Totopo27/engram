@@ -68,6 +68,26 @@ func bruteForceTopK(ids []int64, blobs [][]byte, query []float32, k int, minCosi
 	return all
 }
 
+// exactVectorScanBytes scans packed little-endian vectors directly in memory and returns
+// the exact top-k hits (recall 1.00 against brute-force reference).
+func exactVectorScanBytes(ids []int64, blobs [][]byte, queryVec []float32, k int, minCosine float32) ([]scoredVecHit, bool) {
+	if k <= 0 || len(ids) == 0 {
+		return nil, false
+	}
+	top := make([]scoredVecHit, 0, min(k, len(ids)))
+	for i, blob := range blobs {
+		cos, ok := embed.DotProductLEBytes(queryVec, blob)
+		if !ok {
+			return nil, true
+		}
+		if math.IsNaN(float64(cos)) || math.IsInf(float64(cos), 0) || cos < minCosine {
+			continue
+		}
+		top = insertTopK(top, scoredVecHit{id: ids[i], cos: cos}, k)
+	}
+	return top, false
+}
+
 func TestVectorExactScanRecall100(t *testing.T) {
 	ids, blobs, query := makeBenchVectors(5000, 384, 42)
 	const k = 30

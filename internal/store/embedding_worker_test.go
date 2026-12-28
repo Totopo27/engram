@@ -13,6 +13,16 @@ import (
 	"github.com/Gentleman-Programming/engram/v3/internal/embed"
 )
 
+// Stats returns a snapshot of worker counters and health.
+func (w *EmbeddingWorker) Stats() EmbeddingWorkerStats {
+	if w == nil {
+		return EmbeddingWorkerStats{}
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.stats
+}
+
 type fakeWorkerEmbedder struct {
 	model string
 	fn    func(ctx context.Context, inputs []string) ([][]float32, error)

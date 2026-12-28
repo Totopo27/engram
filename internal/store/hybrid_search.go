@@ -3,7 +3,6 @@ package store
 import (
 	"context"
 	"database/sql"
-	"encoding/binary"
 	"errors"
 	"fmt"
 	"math"
@@ -590,11 +589,14 @@ func (s *Store) loadVectorScanCache(ctx context.Context, model string) (*vectorS
 			if embeddingModel.Valid && embeddingModel.String == model {
 				e.hasSameMod = true
 				if len(blob)%4 == 0 {
-					dims := len(blob) / 4
-					e.vecOffset = len(vecSlab)
-					e.vecLen = dims
-					for i := range dims {
-						vecSlab = append(vecSlab, math.Float32frombits(binary.LittleEndian.Uint32(blob[i*4:i*4+4])))
+					if decoded, decErr := embed.DecodeVector(blob); decErr == nil {
+						e.vecOffset = len(vecSlab)
+						e.vecLen = len(decoded)
+						vecSlab = append(vecSlab, decoded...)
+					} else {
+						// Non-finite float32 values: skip during scoring without triggering dimension_mismatch.
+						e.vecOffset = -1
+						e.vecLen = len(blob) / 4
 					}
 				} else {
 					e.vecLen = -1 // mark corrupt length for dimension_mismatch detection
@@ -683,8 +685,15 @@ func (s *Store) scanVectorsWithCache(
 				dimMismatch = true
 				continue
 			}
+			if e.vecOffset < 0 {
+				continue
+			}
 			vec := snap.vecSlab[e.vecOffset : e.vecOffset+qLen]
-			cos := dotProductUnchecked(queryVec, vec)
+			cos, dotErr := embed.DotProduct(queryVec, vec)
+			if dotErr != nil {
+				dimMismatch = true
+				continue
+			}
 			if math.IsNaN(float64(cos)) || math.IsInf(float64(cos), 0) || cos < minCosine {
 				continue
 			}
@@ -700,23 +709,6 @@ func (s *Store) scanVectorsWithCache(
 		return total, embedded, otherModel, nil, true, nil
 	}
 	return total, embedded, otherModel, top, false, nil
-}
-
-func dotProductUnchecked(a, b []float32) float32 {
-	var s0, s1, s2, s3 float32
-	n := len(a)
-	i := 0
-	for ; i+3 < n; i += 4 {
-		s0 += a[i] * b[i]
-		s1 += a[i+1] * b[i+1]
-		s2 += a[i+2] * b[i+2]
-		s3 += a[i+3] * b[i+3]
-	}
-	sum := (s0 + s1) + (s2 + s3)
-	for ; i < n; i++ {
-		sum += a[i] * b[i]
-	}
-	return sum
 }
 
 func insertTopK(top []scoredVecHit, hit scoredVecHit, k int) []scoredVecHit {
@@ -828,26 +820,6 @@ func (s *Store) exactVectorScan(ctx context.Context, opts SearchOptions, model s
 		return nil, false, err
 	}
 	return top, false, nil
-}
-
-// exactVectorScanBytes scans packed little-endian vectors directly in memory and returns
-// the exact top-k hits (recall 1.00 against brute-force reference).
-func exactVectorScanBytes(ids []int64, blobs [][]byte, queryVec []float32, k int, minCosine float32) ([]scoredVecHit, bool) {
-	if k <= 0 || len(ids) == 0 {
-		return nil, false
-	}
-	top := make([]scoredVecHit, 0, min(k, len(ids)))
-	for i, blob := range blobs {
-		cos, ok := embed.DotProductLEBytes(queryVec, blob)
-		if !ok {
-			return nil, true
-		}
-		if math.IsNaN(float64(cos)) || math.IsInf(float64(cos), 0) || cos < minCosine {
-			continue
-		}
-		top = insertTopK(top, scoredVecHit{id: ids[i], cos: cos}, k)
-	}
-	return top, false
 }
 
 func (s *Store) searchLexicalIDPool(ctx context.Context, query string, opts SearchOptions, poolSize int) (ids []int64, directTopicKey map[int64]bool, fullMatchIDs map[int64]bool, err error) {
