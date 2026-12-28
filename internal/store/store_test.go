@@ -19491,7 +19491,7 @@ func TestShortTermFTSQueryTermLimit(t *testing.T) {
 }
 
 func TestFTSQueriesUseFTSFirstCrossJoin(t *testing.T) {
-	searchQuery, _ := buildSearchFTSQuery(`"memory"`, nil, SearchOptions{}, 10)
+	searchQuery, _ := buildSearchFTSQueryWithNow(`"memory"`, nil, SearchOptions{}, 10, time.Now().UTC().Format(time.RFC3339))
 	for _, tc := range []struct {
 		name      string
 		query     string

@@ -6695,17 +6695,9 @@ func buildSearchPromptsFTSQuery(ftsQuery, project string, limit int) (string, []
 	return sqlQ, append(args, limit)
 }
 
-func buildSearchFTSQuery(ftsQuery string, shortTerms []string, opts SearchOptions, limit int) (string, []any) {
-	return buildSearchFTSQueryWithNow(ftsQuery, shortTerms, opts, limit, time.Now().UTC().Format(time.RFC3339))
-}
-
 func buildSearchFTSQueryWithNow(ftsQuery string, shortTerms []string, opts SearchOptions, limit int, nowRFC3339 string) (string, []any) {
 	return buildSearchFTSQueryWithColumns(`o.id, ifnull(o.sync_id, '') as sync_id, o.session_id, o.type, o.title, o.content, o.tool_name, o.project,
 	       o.scope, o.org, o.topic_key, o.revision_count, o.duplicate_count, o.last_seen_at, o.review_after, o.pinned, o.created_at, o.updated_at, o.deleted_at, o.superseded_by_sync_id, o.expires_at`, ftsQuery, shortTerms, opts, limit, nowRFC3339)
-}
-
-func buildSearchPreviewFTSQuery(ftsQuery string, shortTerms []string, opts SearchOptions, limit int) (string, []any) {
-	return buildSearchPreviewFTSQueryWithNow(ftsQuery, shortTerms, opts, limit, time.Now().UTC().Format(time.RFC3339))
 }
 
 func buildSearchPreviewFTSQueryWithNow(ftsQuery string, shortTerms []string, opts SearchOptions, limit int, nowRFC3339 string) (string, []any) {
@@ -6924,17 +6916,9 @@ func escapeLIKE(term string) string {
 	return strings.ReplaceAll(term, `_`, `\_`)
 }
 
-func buildSearchLIKEQuery(terms []string, opts SearchOptions, limit int) (string, []any) {
-	return buildSearchLIKEQueryWithNow(terms, opts, limit, time.Now().UTC().Format(time.RFC3339))
-}
-
 func buildSearchLIKEQueryWithNow(terms []string, opts SearchOptions, limit int, nowRFC3339 string) (string, []any) {
 	return buildSearchLIKEQueryWithColumns(`o.id, ifnull(o.sync_id, '') as sync_id, o.session_id, o.type, o.title, o.content, o.tool_name, o.project,
 	       o.scope, o.org, o.topic_key, o.revision_count, o.duplicate_count, o.last_seen_at, o.review_after, o.pinned, o.created_at, o.updated_at, o.deleted_at, o.superseded_by_sync_id, o.expires_at`, terms, opts, limit, nowRFC3339)
-}
-
-func buildSearchPreviewLIKEQuery(terms []string, opts SearchOptions, limit int) (string, []any) {
-	return buildSearchPreviewLIKEQueryWithNow(terms, opts, limit, time.Now().UTC().Format(time.RFC3339))
 }
 
 func buildSearchPreviewLIKEQueryWithNow(terms []string, opts SearchOptions, limit int, nowRFC3339 string) (string, []any) {
