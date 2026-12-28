@@ -942,6 +942,7 @@ type Store struct {
 
 	embedderMu    sync.RWMutex
 	embedder      embed.Embedder
+	embeddingWake func()
 	vectorCacheMu sync.Mutex
 	vectorCache   *vectorScanCache
 
@@ -4890,6 +4891,9 @@ func (s *Store) addPreparedObservation(p AddObservationParams, title, content st
 	if err != nil {
 		return AddObservationResult{}, err
 	}
+	if !replayed {
+		s.notifyEmbeddingNeeded()
+	}
 	return AddObservationResult{ID: observationID, Replayed: replayed}, nil
 }
 
@@ -5810,6 +5814,7 @@ func (s *Store) updateObservation(id int64, p UpdateObservationParams, expected 
 	if err != nil {
 		return nil, err
 	}
+	s.notifyEmbeddingNeeded()
 	return updated, nil
 }
 
@@ -8087,6 +8092,9 @@ func (s *Store) Import(data *ExportData) (*ImportResult, error) {
 	if err := s.commitHook(tx); err != nil {
 		return nil, fmt.Errorf("import: commit: %w", err)
 	}
+	if result.ObservationsImported > 0 || result.ObservationsUpdated > 0 {
+		s.notifyEmbeddingNeeded()
+	}
 
 	return result, nil
 }
@@ -9259,7 +9267,7 @@ func (s *Store) ApplyPulledMutationPreservingSyncState(targetKey string, mutatio
 
 func (s *Store) applyPulledMutation(targetKey string, mutation SyncMutation, preserveSyncState bool) error {
 	targetKey = normalizeSyncTargetKey(targetKey)
-	return s.withTx(func(tx *sql.Tx) error {
+	err := s.withTx(func(tx *sql.Tx) error {
 		state, err := s.getSyncStateTx(tx, targetKey)
 		if err != nil {
 			return err
@@ -9303,6 +9311,10 @@ func (s *Store) applyPulledMutation(targetKey string, mutation SyncMutation, pre
 		)
 		return err
 	})
+	if err == nil && mutation.Entity == SyncEntityObservation && mutation.Op != SyncOpDelete {
+		s.notifyEmbeddingNeeded()
+	}
+	return err
 }
 
 // relationApplyFailureSyncID derives the sync_apply_deferred key for a failed

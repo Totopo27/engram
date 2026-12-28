@@ -178,6 +178,23 @@ func (c *HTTPClient) Model() string {
 	return c.model
 }
 
+// WithTimeout returns a shallow copy of c using a new http.Client with timeout.
+// It does not mutate c. Non-positive timeouts fall back to DefaultTimeout.
+func (c *HTTPClient) WithTimeout(timeout time.Duration) *HTTPClient {
+	if c == nil {
+		return nil
+	}
+	if timeout <= 0 {
+		timeout = DefaultTimeout
+	}
+	return &HTTPClient{
+		endpoint: c.endpoint,
+		model:    c.model,
+		apiKey:   c.apiKey,
+		client:   &http.Client{Timeout: timeout},
+	}
+}
+
 type embedRequest struct {
 	Model string   `json:"model"`
 	Input []string `json:"input"`

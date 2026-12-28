@@ -7,10 +7,13 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/Gentleman-Programming/engram/v3/internal/embed"
 	"github.com/Gentleman-Programming/engram/v3/internal/store"
 )
+
+const defaultWorkerBatchTimeout = 10 * time.Second
 
 var newEmbedderFromEnv = func() (embed.Embedder, bool) {
 	cfg, ok := embed.ConfigFromEnv()
@@ -29,6 +32,30 @@ func attachEnvEmbedder(s *store.Store) {
 	}
 }
 
+// tryStartEmbeddingWorker starts the background embedding worker when an embedder
+// is attached and ENGRAM_EMBEDDING_ASYNC is not explicitly disabled ("0"/"false"/"off"/"no").
+// Returns nil when disabled (zero goroutines).
+func tryStartEmbeddingWorker(ctx context.Context, s *store.Store) func() {
+	if s == nil || s.Embedder() == nil {
+		return nil
+	}
+	switch strings.ToLower(strings.TrimSpace(os.Getenv("ENGRAM_EMBEDDING_ASYNC"))) {
+	case "0", "false", "off", "no":
+		return nil
+	}
+	workerEmbedder := s.Embedder()
+	if hc, ok := workerEmbedder.(*embed.HTTPClient); ok {
+		timeout := defaultWorkerBatchTimeout
+		if cfg, ok := embed.ConfigFromEnv(); ok && cfg.Timeout > timeout {
+			timeout = cfg.Timeout
+		}
+		workerEmbedder = hc.WithTimeout(timeout)
+	}
+	w := store.NewEmbeddingWorker(s, workerEmbedder, store.DefaultEmbeddingWorkerConfig())
+	w.Start(ctx)
+	return w.Stop
+}
+
 func printEmbeddingsUsage(w io.Writer) {
 	fmt.Fprintln(w, `Usage:
   engram embeddings backfill [--project PROJECT | --all] [--batch-size N]
@@ -43,7 +70,8 @@ Environment:
   ENGRAM_EMBEDDING_URL         OpenAI-compatible POST /v1/embeddings endpoint (required)
   ENGRAM_EMBEDDING_MODEL       Embedding model identifier (required)
   ENGRAM_EMBEDDING_TIMEOUT_MS  HTTP timeout per request in ms (default: 300)
-  ENGRAM_EMBEDDING_API_KEY     Optional Bearer token`)
+  ENGRAM_EMBEDDING_API_KEY     Optional Bearer token
+  ENGRAM_EMBEDDING_ASYNC       Background embedding worker in serve/mcp (default: enabled when URL+model set; 0/false disables)`)
 }
 
 func cmdEmbeddings(cfg store.Config) {

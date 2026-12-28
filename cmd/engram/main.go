@@ -1085,6 +1085,7 @@ func serveWith(cfg store.Config, options serveOptions) error {
 		return nil
 	}
 	attachEnvEmbedder(s)
+	embedStop := tryStartEmbeddingWorker(ctx, s)
 
 	srv := newHTTPServer(s, options.port)
 	if startup != nil {
@@ -1142,6 +1143,10 @@ func serveWith(cfg store.Config, options serveOptions) error {
 	// All exit paths stop background work before closing the store.
 	stopBackground := func() {
 		cancel()
+		if embedStop != nil {
+			embedStop()
+			embedStop = nil
+		}
 		if mgrStop != nil {
 			mgrStop()
 			mgrStop = nil
@@ -1365,6 +1370,7 @@ func cmdMCP(cfg store.Config) {
 	// Autosync remains opt-in via ENGRAM_CLOUD_AUTOSYNC=1 and never makes MCP
 	// startup fatal when cloud config is missing or invalid.
 	ctx, cancel := context.WithCancel(context.Background())
+	embedStop := tryStartEmbeddingWorker(ctx, s)
 	_, mgrStop := tryStartAutosync(ctx, s, cfg)
 	// stopAutosync is invoked concurrently: cmdMCP's deferred call runs on the
 	// main goroutine while the stdio EOF unwind hook may call it from the
@@ -1373,6 +1379,9 @@ func cmdMCP(cfg store.Config) {
 	stopAutosync := func() {
 		stopAutosyncOnce.Do(func() {
 			cancel()
+			if embedStop != nil {
+				embedStop()
+			}
 			if mgrStop != nil {
 				mgrStop()
 			}
@@ -4291,6 +4300,9 @@ Environment:
                      Per-query embedding timeout in ms (default: 300).
   ENGRAM_EMBEDDING_API_KEY
                      Optional Bearer token for the embedding endpoint.
+  ENGRAM_EMBEDDING_ASYNC
+                     Background embedding worker in serve/mcp (default: enabled when URL+model
+                     are set; set to 0/false to disable background embedding).
   ENGRAM_DATA_DIR    Engram CLI data directory. Empty or whitespace-only values use the
                      platform default; nonblank values are used as provided (default: ~/.engram)
   ENGRAM_PORT        Override HTTP server port (default: 7437)

@@ -133,9 +133,10 @@ func (s *Store) SetObservationEmbedding(id int64, model string, vec []float32) e
 }
 
 type backfillRow struct {
-	id      int64
-	title   string
-	content string
+	id             int64
+	title          string
+	content        string
+	normalizedHash string
 }
 
 // BackfillEmbeddings computes and persists local embeddings for active observations
@@ -182,7 +183,7 @@ func (s *Store) BackfillEmbeddings(ctx context.Context, embedder embed.Embedder,
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		batchSQL := `SELECT id, title, content FROM observations
+		batchSQL := `SELECT id, title, content, COALESCE(normalized_hash, '') FROM observations
 			WHERE deleted_at IS NULL
 			  AND id > ?
 			  AND (embedding IS NULL OR length(embedding) = 0 OR embedding_model IS NULL OR embedding_model != ?)`
@@ -201,7 +202,7 @@ func (s *Store) BackfillEmbeddings(ctx context.Context, embedder embed.Embedder,
 		batch := make([]backfillRow, 0, batchSize)
 		for rows.Next() {
 			var r backfillRow
-			if err := rows.Scan(&r.id, &r.title, &r.content); err != nil {
+			if err := rows.Scan(&r.id, &r.title, &r.content, &r.normalizedHash); err != nil {
 				_ = rows.Close()
 				return nil, err
 			}
@@ -255,22 +256,28 @@ func (s *Store) BackfillEmbeddings(ctx context.Context, embedder embed.Embedder,
 		}
 
 		ts := Now()
+		var embeddedInBatch int
 		if err := s.withTx(func(tx *sql.Tx) error {
+			embeddedInBatch = 0
 			for i, r := range batch {
-				if _, err := s.execHook(tx,
+				res, err := s.execHook(tx,
 					`UPDATE observations
 					 SET embedding = ?, embedding_model = ?, embedding_created_at = ?
-					 WHERE id = ? AND deleted_at IS NULL`,
-					blobs[i], model, ts, r.id,
-				); err != nil {
+					 WHERE id = ? AND deleted_at IS NULL AND title = ? AND COALESCE(normalized_hash, '') = ?`,
+					blobs[i], model, ts, r.id, r.title, r.normalizedHash,
+				)
+				if err != nil {
 					return err
+				}
+				if n, _ := res.RowsAffected(); n > 0 {
+					embeddedInBatch += int(n)
 				}
 			}
 			return nil
 		}); err != nil {
 			return nil, err
 		}
-		result.Embedded += len(batch)
+		result.Embedded += embeddedInBatch
 	}
 
 	return result, nil

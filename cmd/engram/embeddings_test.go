@@ -127,3 +127,45 @@ func TestRunEmbeddingsCommand_BackfillIdempotent(t *testing.T) {
 		t.Fatalf("expected 0 extra HTTP calls on idempotent rerun, got total %d", calls.Load())
 	}
 }
+
+func TestTryStartEmbeddingWorker(t *testing.T) {
+	s, err := store.New(store.FallbackConfig(t.TempDir()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = s.Close() }()
+
+	// Unattached embedder -> nil stop func (zero goroutines).
+	if stop := tryStartEmbeddingWorker(t.Context(), s); stop != nil {
+		stop()
+		t.Fatal("expected nil stop func when embedder is not attached")
+	}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{"model": "cli-worker", "data": []any{}})
+	}))
+	defer srv.Close()
+
+	s.SetEmbedder(embed.NewHTTPClient(embed.Config{URL: srv.URL, Model: "cli-worker"}))
+
+	for _, val := range []string{"0", "false", "OFF", "no"} {
+		t.Run("disabled_"+val, func(t *testing.T) {
+			t.Setenv("ENGRAM_EMBEDDING_ASYNC", val)
+			if stop := tryStartEmbeddingWorker(t.Context(), s); stop != nil {
+				stop()
+				t.Fatalf("expected nil stop func when ENGRAM_EMBEDDING_ASYNC=%q", val)
+			}
+		})
+	}
+
+	t.Run("enabled_by_default_starts_and_stops", func(t *testing.T) {
+		t.Setenv("ENGRAM_EMBEDDING_ASYNC", "")
+		stop := tryStartEmbeddingWorker(t.Context(), s)
+		if stop == nil {
+			t.Fatal("expected non-nil stop func when embedder attached")
+		}
+		stop()
+		stop()
+	})
+}

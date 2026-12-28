@@ -135,6 +135,37 @@ func TestVectorCodecAndDotProduct(t *testing.T) {
 	}
 }
 
+func TestHTTPClient_WithTimeout(t *testing.T) {
+	var nilClient *HTTPClient
+	if nilClient.WithTimeout(time.Second) != nil {
+		t.Fatal("expected nil client WithTimeout to return nil")
+	}
+
+	orig := NewHTTPClient(Config{
+		URL:     "http://127.0.0.1:11434",
+		Model:   "all-minilm",
+		APIKey:  "tok-123",
+		Timeout: 250 * time.Millisecond,
+	})
+	longer := orig.WithTimeout(5 * time.Second)
+	if longer == orig {
+		t.Fatal("expected WithTimeout to return a distinct client")
+	}
+	if orig.client.Timeout != 250*time.Millisecond {
+		t.Fatalf("original client timeout mutated to %v", orig.client.Timeout)
+	}
+	if longer.client.Timeout != 5*time.Second {
+		t.Fatalf("derived timeout = %v, want 5s", longer.client.Timeout)
+	}
+	if longer.endpoint != orig.endpoint || longer.model != orig.model || longer.apiKey != orig.apiKey {
+		t.Fatalf("derived client lost config fields: %+v vs %+v", longer, orig)
+	}
+	fallback := orig.WithTimeout(0)
+	if fallback.client.Timeout != DefaultTimeout {
+		t.Fatalf("non-positive timeout = %v, want %v", fallback.client.Timeout, DefaultTimeout)
+	}
+}
+
 func TestHTTPClient_SuccessAndOutOfOrderIndices(t *testing.T) {
 	var gotPath, gotAuth string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
