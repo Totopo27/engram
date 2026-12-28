@@ -207,6 +207,7 @@ engram sync --cloud --project <name>
                               Sync one project against the configured cloud endpoint
 engram conflicts <sub>        Conflict audit: list, show, stats, scan, deferred, prune
 engram doctor                 Read-only diagnostics [--json] [--project P] [--check CODE]
+engram scrub                  Scan/redact local SQLite secrets [--project P] [--apply] [--drop-unredactable] [--json]
 engram cloud <sub>            Optional cloud configuration, enrollment, upgrade, and server
 engram projects list          List projects with observation/session/prompt counts
 engram projects alias --help  Local future-only aliases; set/list/remove/resolve
@@ -2030,6 +2031,15 @@ Engram does not record a firehose of raw tool calls. Raw tool calls (`edit: {fil
 
 `mem_save` can also best-effort store the current user prompt when its runtime supplies context for the same project/session and `capture_prompt` is not disabled. MCP uses process-local context (typically fed by `mem_save_prompt`); native Pi supplies its eligible current turn's redacted, full-length content. Go dedupes independent prompt rows by session/project/content; there is no explicit observation-ID link. The save still succeeds if context is missing or capture fails, and opting out does not disable Pi's independent lifecycle capture.
 
+### Fail-Closed Secret Protection & Local Scrubbing
+
+Engram includes a built-in pure-Go secret scanner that fails closed before credential-like content crosses Git sync or Engram Cloud boundaries, even if the value was not wrapped in `<private>` tags:
+
+- **Boundaries protected**: local Git chunk export (`engram sync`), cloud autosync push, cloud server ingress (`engram cloud serve`), and `engram cloud upgrade` (`bootstrap` / `remirror`).
+- **Scanner backends**: `ENGRAM_SECRET_SCANNER` selects `builtin` (default), `trufflehog`, or `gitleaks` (optional binary override via `ENGRAM_SECRET_SCANNER_BIN`). Unknown or failing scanners fail closed. Cloud ingress scanning is enabled by default and can be explicitly disabled with `ENGRAM_CLOUD_SECRET_SCAN=0`/`false`.
+- **Local remediation**: run `engram scrub [--project P]` (dry-run by default) to inspect findings without mutating data, then `engram scrub [--project P] --apply` to redact detected secrets in place, rebuild FTS indexes, run `VACUUM`, and truncate the WAL. Pass `--drop-unredactable` to delete records that still fail scanning after redaction, and `--json` for machine-readable output.
+- **Scope boundary**: the gate protects Git sync and Engram Cloud replication boundaries plus local SQLite scrubbing. Local `mem_save` writes and the beta `engram obsidian-export` command are outside this egress gate.
+
 ---
 
 ## Terminal UI (TUI)
@@ -2334,6 +2344,7 @@ Missing `ENGRAM_CLOUD_TOKEN` or `ENGRAM_CLOUD_SERVER` logs an `ERROR` and disabl
 | `policy_forbidden` | Project access denied (403)                             | Check the server-side `ENGRAM_CLOUD_ALLOWED_PROJECTS` policy for the denied project; a managed principal's project grant may also need checking. The client does not expose allowlist contents. |
 | `internal_error`   | Panic inside the sync cycle                             | Check logs for stack trace                                                   |
 | `upgrade_paused`   | Autosync paused during cloud upgrade (`PhaseDisabled`)  | Call `ResumeAfterUpgrade` or restart                                         |
+| `secret_egress_blocked` | Fail-closed secret scanner detected credential-like content before cloud sync | Run `engram scrub --project <name>` to inspect, then `engram scrub --project <name> --apply` to redact locally and retry sync |
 
 Note: when the cloud server returns 404 on mutation endpoints, the transport logs `[autosync] cloud mutation endpoint returned 404 (server_unsupported)` and the transport-level `ErrorCode` is `"server_unsupported"`, but the manager surfaces this as `reason_code: transport_failed`.
 

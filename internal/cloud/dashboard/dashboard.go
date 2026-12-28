@@ -253,6 +253,8 @@ func reasonHeadline(code string) string {
 		return "Authentication required"
 	case constants.ReasonTransportFailed:
 		return "Transport failure"
+	case constants.ReasonSecretEgressBlocked:
+		return "Blocked — secret detected before sync"
 	default:
 		if code == "" {
 			return "Healthy"
