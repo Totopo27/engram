@@ -133,10 +133,13 @@ func (s *Store) SetObservationEmbedding(id int64, model string, vec []float32) e
 }
 
 type backfillRow struct {
-	id             int64
-	title          string
-	content        string
-	normalizedHash string
+	id                 int64
+	title              string
+	content            string
+	normalizedHash     string
+	updatedAt          string
+	embeddingModel     string
+	embeddingCreatedAt string
 }
 
 // BackfillEmbeddings computes and persists local embeddings for active observations
@@ -183,7 +186,7 @@ func (s *Store) BackfillEmbeddings(ctx context.Context, embedder embed.Embedder,
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		batchSQL := `SELECT id, title, content, COALESCE(normalized_hash, '') FROM observations
+		batchSQL := `SELECT id, title, content, COALESCE(normalized_hash, ''), COALESCE(updated_at, ''), COALESCE(embedding_model, ''), COALESCE(embedding_created_at, '') FROM observations
 			WHERE deleted_at IS NULL
 			  AND id > ?
 			  AND (embedding IS NULL OR length(embedding) = 0 OR embedding_model IS NULL OR embedding_model != ?)`
@@ -202,7 +205,7 @@ func (s *Store) BackfillEmbeddings(ctx context.Context, embedder embed.Embedder,
 		batch := make([]backfillRow, 0, batchSize)
 		for rows.Next() {
 			var r backfillRow
-			if err := rows.Scan(&r.id, &r.title, &r.content, &r.normalizedHash); err != nil {
+			if err := rows.Scan(&r.id, &r.title, &r.content, &r.normalizedHash, &r.updatedAt, &r.embeddingModel, &r.embeddingCreatedAt); err != nil {
 				_ = rows.Close()
 				return nil, err
 			}
@@ -263,8 +266,14 @@ func (s *Store) BackfillEmbeddings(ctx context.Context, embedder embed.Embedder,
 				res, err := s.execHook(tx,
 					`UPDATE observations
 					 SET embedding = ?, embedding_model = ?, embedding_created_at = ?
-					 WHERE id = ? AND deleted_at IS NULL AND title = ? AND COALESCE(normalized_hash, '') = ?`,
-					blobs[i], model, ts, r.id, r.title, r.normalizedHash,
+					 WHERE id = ? AND deleted_at IS NULL
+					   AND title = ?
+					   AND content = ?
+					   AND COALESCE(normalized_hash, '') = ?
+					   AND COALESCE(updated_at, '') = ?
+					   AND COALESCE(embedding_model, '') = ?
+					   AND COALESCE(embedding_created_at, '') = ?`,
+					blobs[i], model, ts, r.id, r.title, r.content, r.normalizedHash, r.updatedAt, r.embeddingModel, r.embeddingCreatedAt,
 				)
 				if err != nil {
 					return err

@@ -162,11 +162,11 @@ func (w *EmbeddingWorker) Start(ctx context.Context) {
 	w.started = true
 	w.cancel = cancel
 	w.stats.Running = true
-	// Register wg before spawning so an immediate Stop() never races wg.Add/wg.Wait.
+	// Register wg and wake hook before unlocking so a concurrent Stop() never leaves a stale callback.
 	w.wg.Add(1)
+	w.store.setEmbeddingWake(w.Notify)
 	w.mu.Unlock()
 
-	w.store.setEmbeddingWake(w.Notify)
 	go w.run(runCtx)
 	// Trigger an initial drain for any pre-existing unembedded observations.
 	w.Notify()
@@ -196,12 +196,11 @@ func (w *EmbeddingWorker) Stop() {
 	}
 	w.stopped = true
 	cancel := w.cancel
-	wasStarted := w.started
-	w.mu.Unlock()
-
-	if w.store != nil && wasStarted {
+	if w.store != nil && w.started {
 		w.store.setEmbeddingWake(nil)
 	}
+	w.mu.Unlock()
+
 	if cancel != nil {
 		cancel()
 	}
@@ -359,7 +358,7 @@ func (w *EmbeddingWorker) drainOnce(ctx context.Context) error {
 			return err
 		}
 
-		batchSQL := `SELECT id, title, content, COALESCE(normalized_hash, '') FROM observations
+		batchSQL := `SELECT id, title, content, COALESCE(normalized_hash, ''), COALESCE(updated_at, ''), COALESCE(embedding_model, ''), COALESCE(embedding_created_at, '') FROM observations
 			WHERE deleted_at IS NULL
 			  AND id > ?
 			  AND (embedding IS NULL OR length(embedding) = 0 OR embedding_model IS NULL OR embedding_model != ?)
@@ -372,7 +371,7 @@ func (w *EmbeddingWorker) drainOnce(ctx context.Context) error {
 		batch := make([]backfillRow, 0, w.cfg.BatchSize)
 		for rows.Next() {
 			var r backfillRow
-			if err := rows.Scan(&r.id, &r.title, &r.content, &r.normalizedHash); err != nil {
+			if err := rows.Scan(&r.id, &r.title, &r.content, &r.normalizedHash, &r.updatedAt, &r.embeddingModel, &r.embeddingCreatedAt); err != nil {
 				_ = rows.Close()
 				return w.recordFailure(ctx, err)
 			}
@@ -443,8 +442,14 @@ func (w *EmbeddingWorker) drainOnce(ctx context.Context) error {
 				res, err := w.store.execHook(tx,
 					`UPDATE observations
 					 SET embedding = ?, embedding_model = ?, embedding_created_at = ?
-					 WHERE id = ? AND deleted_at IS NULL AND title = ? AND COALESCE(normalized_hash, '') = ?`,
-					blobs[i], w.model, ts, r.id, r.title, r.normalizedHash,
+					 WHERE id = ? AND deleted_at IS NULL
+					   AND title = ?
+					   AND content = ?
+					   AND COALESCE(normalized_hash, '') = ?
+					   AND COALESCE(updated_at, '') = ?
+					   AND COALESCE(embedding_model, '') = ?
+					   AND COALESCE(embedding_created_at, '') = ?`,
+					blobs[i], w.model, ts, r.id, r.title, r.content, r.normalizedHash, r.updatedAt, r.embeddingModel, r.embeddingCreatedAt,
 				)
 				if err != nil {
 					return err
