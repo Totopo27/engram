@@ -509,6 +509,67 @@ func (s *Store) SearchHybridPreviewsContext(ctx context.Context, query string, o
 	return results, meta, nil
 }
 
+// SearchHybridContext mirrors SearchHybridPreviewsContext for full Observation rows
+// (used by default non-compact HTTP /search callers). When hybrid search degrades to
+// lexical fallback for any reason, it delegates directly to SearchContext so fallback
+// behavior matches pure FTS5 identically.
+func (s *Store) SearchHybridContext(ctx context.Context, query string, opts SearchOptions) ([]SearchResult, SearchMeta, error) {
+	previews, meta, err := s.SearchHybridPreviewsContext(ctx, query, opts)
+	if err != nil {
+		return nil, meta, err
+	}
+	if meta.SearchMode != SearchModeHybrid {
+		hits, searchErr := s.SearchContext(ctx, query, opts)
+		return hits, meta, searchErr
+	}
+	if len(previews) == 0 {
+		return []SearchResult{}, meta, nil
+	}
+
+	placeholders := make([]string, len(previews))
+	args := make([]any, len(previews))
+	for i, p := range previews {
+		placeholders[i] = "?"
+		args[i] = p.ID
+	}
+	sqlQ := `SELECT ` + observationSelectColumns + ` FROM observations WHERE deleted_at IS NULL AND id IN (` + strings.Join(placeholders, ",") + `)`
+	rows, err := s.db.QueryContext(ctx, sqlQ, args...)
+	if err != nil {
+		return nil, SearchMeta{}, err
+	}
+	defer func() { _ = rows.Close() }()
+
+	byID := make(map[int64]SearchResult, len(previews))
+	for rows.Next() {
+		if err := ctx.Err(); err != nil {
+			return nil, SearchMeta{}, err
+		}
+		var sr SearchResult
+		if err := rows.Scan(
+			&sr.ID, &sr.SyncID, &sr.SessionID, &sr.Type, &sr.Title, &sr.Content,
+			&sr.ToolName, &sr.Project, &sr.Scope, &sr.Org, &sr.TopicKey, &sr.RevisionCount, &sr.DuplicateCount,
+			&sr.LastSeenAt, &sr.ReviewAfter, &sr.Pinned, &sr.CreatedAt, &sr.UpdatedAt, &sr.DeletedAt, &sr.SupersededBySyncID,
+		); err != nil {
+			return nil, SearchMeta{}, err
+		}
+		byID[sr.ID] = sr
+	}
+	if err := rows.Err(); err != nil {
+		return nil, SearchMeta{}, err
+	}
+
+	out := make([]SearchResult, 0, len(previews))
+	for _, p := range previews {
+		sr, ok := byID[p.ID]
+		if !ok {
+			continue
+		}
+		sr.Rank = p.Rank
+		out = append(out, sr)
+	}
+	return out, meta, nil
+}
+
 func (s *Store) dbVersionPair(ctx context.Context) (dataVersion, totalChanges int64, err error) {
 	if err = s.db.QueryRowContext(ctx, `PRAGMA data_version`).Scan(&dataVersion); err != nil {
 		return 0, 0, err

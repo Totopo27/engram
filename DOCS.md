@@ -222,6 +222,8 @@ engram projects prune         Prune projects with zero observations [--dry-run] 
 engram projects rescue-ownership --project <name> [--session <id>] [--observation <id>] [--prompt <id>]
                               Repair legacy local ownership without a server token
 engram obsidian-export        Export memories to Obsidian (beta; --all for every project)
+engram embeddings backfill [--project P|--all] [--batch-size N]
+                              Compute local opt-in embeddings for active observations
 engram version                Show version
 ```
 
@@ -2029,6 +2031,22 @@ Instead of a separate LLM service, the agent itself compresses observations. The
 Engram does not record a firehose of raw tool calls. Raw tool calls (`edit: {file: "foo.go"}`, `bash: {command: "go build"}`) are noisy and pollute FTS5 search. The agent's curated summaries are higher signal, more searchable, and don't bloat the database. Shell history and git provide the raw audit trail.
 
 `mem_save` can also best-effort store the current user prompt when its runtime supplies context for the same project/session and `capture_prompt` is not disabled. MCP uses process-local context (typically fed by `mem_save_prompt`); native Pi supplies its eligible current turn's redacted, full-length content. Go dedupes independent prompt rows by session/project/content; there is no explicit observation-ID link. The save still succeeds if context is missing or capture fails, and opting out does not disable Pi's independent lifecycle capture.
+
+### Opt-in Hybrid Search (Embeddings)
+
+Hybrid search is disabled by default (zero external dependencies, zero background goroutines, and unchanged FTS5 behavior). To enable it, configure both `ENGRAM_EMBEDDING_URL` and `ENGRAM_EMBEDDING_MODEL` to point at an OpenAI-compatible `POST /v1/embeddings` endpoint:
+
+| Variable | Required | Description |
+| --- | --- | --- |
+| `ENGRAM_EMBEDDING_URL` | Yes | Base URL or full `/v1/embeddings` endpoint |
+| `ENGRAM_EMBEDDING_MODEL` | Yes | Embedding model identifier sent in requests |
+| `ENGRAM_EMBEDDING_TIMEOUT_MS` | No | Per-query HTTP timeout in milliseconds (default: `300`) |
+| `ENGRAM_EMBEDDING_API_KEY` | No | Optional Bearer token for the embedding endpoint |
+| `ENGRAM_EMBEDDING_ASYNC` | No | Background worker in `engram serve` / `engram mcp` (enabled when URL + model are set; set to `0`/`false`/`off`/`no` to disable) |
+
+- **Local-only storage**: embeddings are written only to the local SQLite `embedding`, `embedding_model`, and `embedding_created_at` columns and are never enqueued to `sync_mutations`.
+- **Backfill & background worker**: run `engram embeddings backfill [--project P|--all] [--batch-size N]` to populate existing active observations; when enabled in `engram serve` or `engram mcp`, the background worker embeds newly saved observations asynchronously with optimistic CAS guards and exponential backoff.
+- **HTTP/MCP parity & explicit fallback**: both MCP `mem_search` and HTTP `GET /search` (compact and full response formats) use hybrid FTS5 + exact cosine scan with RRF (`k=60`). When the provider is unavailable, times out, returns mismatched dimensions/models, or coverage is below 50%, search degrades cleanly to FTS5 and compact responses include `search_mode: "lexical_fallback"` and `fallback_reason`.
 
 ---
 

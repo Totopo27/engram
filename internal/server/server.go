@@ -952,7 +952,21 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request) {
 		MatchMode: matchMode,
 	}
 	if responseFormat == "compact" {
-		previews, relations, searchErr := agentops.SearchPreviews(r.Context(), s.store, query, opts)
+		var (
+			previews   []store.SearchPreviewResult
+			relations  map[string]store.ObservationRelations
+			searchMeta *store.SearchMeta
+			searchErr  error
+		)
+		if s.store.Embedder() != nil {
+			var meta store.SearchMeta
+			previews, meta, relations, searchErr = agentops.SearchHybridPreviews(r.Context(), s.store, query, opts)
+			if searchErr == nil {
+				searchMeta = &meta
+			}
+		} else {
+			previews, relations, searchErr = agentops.SearchPreviews(r.Context(), s.store, query, opts)
+		}
 		if searchErr != nil {
 			if errors.Is(searchErr, store.ErrFTSQueryTooLarge) {
 				jsonError(w, http.StatusBadRequest, searchErr.Error())
@@ -965,10 +979,22 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request) {
 		if len(previews) == 0 {
 			summary = fmt.Sprintf("No memories found for: %q", query)
 		}
-		jsonResponse(w, http.StatusOK, map[string]any{"result": summary, "results": store.CompactSearchProjection(previews, relations)})
+		payload := map[string]any{"result": summary, "results": store.CompactSearchProjection(previews, relations)}
+		if searchMeta != nil {
+			payload["search_mode"] = searchMeta.SearchMode
+			if searchMeta.FallbackReason != "" {
+				payload["fallback_reason"] = searchMeta.FallbackReason
+			}
+		}
+		jsonResponse(w, http.StatusOK, payload)
 		return
 	}
-	results, err := s.store.SearchContext(r.Context(), query, opts)
+	var results []store.SearchResult
+	if s.store.Embedder() != nil {
+		results, _, err = s.store.SearchHybridContext(r.Context(), query, opts)
+	} else {
+		results, err = s.store.SearchContext(r.Context(), query, opts)
+	}
 	if err != nil {
 		if errors.Is(err, store.ErrFTSQueryTooLarge) {
 			jsonError(w, http.StatusBadRequest, err.Error())
