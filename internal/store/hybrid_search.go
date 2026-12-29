@@ -885,12 +885,16 @@ func insertTopK(top []scoredVecHit, hit scoredVecHit, k int) []scoredVecHit {
 	return top
 }
 
+func hybridNotExpiredSQL(prefix string) string {
+	return " AND (" + prefix + "expires_at IS NULL OR " + prefix + "expires_at = '' OR julianday(" + prefix + "expires_at) IS NULL OR julianday(" + prefix + "expires_at) > julianday('now'))"
+}
+
 func appendHybridFilterSQL(base string, args []any, opts SearchOptions, alias string) (string, []any) {
 	prefix := ""
 	if alias != "" {
 		prefix = alias + "."
 	}
-	base += " AND (" + prefix + "expires_at IS NULL OR " + prefix + "expires_at = '' OR julianday(" + prefix + "expires_at) IS NULL OR julianday(" + prefix + "expires_at) > julianday('now'))"
+	base += hybridNotExpiredSQL(prefix)
 	if opts.Type != "" {
 		base += " AND " + prefix + "type = ?"
 		args = append(args, opts.Type)
@@ -1053,22 +1057,7 @@ func (s *Store) searchLexicalIDPool(ctx context.Context, query string, opts Sear
 		if strings.Contains(q, "/") {
 			tkSQL := `SELECT id FROM observations WHERE topic_key = ? AND deleted_at IS NULL`
 			tkArgs := []any{q}
-			if opts.Type != "" {
-				tkSQL += " AND type = ?"
-				tkArgs = append(tkArgs, opts.Type)
-			}
-			if opts.Project != "" {
-				tkSQL += " AND LOWER(project) = ?"
-				tkArgs = append(tkArgs, opts.Project)
-			}
-			if opts.Scope != "" {
-				tkSQL += " AND scope = ?"
-				tkArgs = append(tkArgs, normalizeScope(opts.Scope))
-			}
-			if opts.Org != "" {
-				tkSQL += " AND org = ?"
-				tkArgs = append(tkArgs, opts.Org)
-			}
+			tkSQL, tkArgs = appendHybridFilterSQL(tkSQL, tkArgs, opts, "")
 			tkSQL += " ORDER BY updated_at DESC LIMIT ?"
 			tkArgs = append(tkArgs, limit)
 			tkRows, tkErr := s.db.QueryContext(ctx, tkSQL, tkArgs...)
@@ -1179,7 +1168,7 @@ func (s *Store) hydrateHybridCandidates(ctx context.Context, ids []int64) (map[i
 		project, topic_key, scope, org, review_after, pinned, created_at,
 		updated_at, last_seen_at, COALESCE(revision_count, 0), COALESCE(duplicate_count, 0)
 		FROM observations
-		WHERE deleted_at IS NULL AND id IN (` + strings.Join(placeholders, ",") + `)`
+		WHERE deleted_at IS NULL AND id IN (` + strings.Join(placeholders, ",") + `)` + hybridNotExpiredSQL("")
 
 	rows, err := s.db.QueryContext(ctx, sqlQ, args...)
 	if err != nil {

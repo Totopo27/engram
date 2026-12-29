@@ -237,6 +237,84 @@ func TestP5_HybridCacheVsDirectSQLParity_CorruptEmptyAndFilterEdgeCases(t *testi
 		}
 	})
 
+	t.Run("expired observations excluded from direct topic_key and FTS hybrid paths", func(t *testing.T) {
+		s := newTestStore(t)
+		if err := s.CreateSession("p5-exp-tk", "engram", t.TempDir()); err != nil {
+			t.Fatal(err)
+		}
+		v := p5UnitVec(4, 0)
+		s.SetEmbedder(&fixtureEmbedder{
+			model: "m1",
+			byTxt: map[string][]float32{
+				"arch/expired-key": v,
+				"tokexpfts":        v,
+				"arch/active-key":  v,
+			},
+		})
+		addDoc := func(title, content, topicKey, exp string) int64 {
+			id, err := s.AddObservation(AddObservationParams{
+				SessionID: "p5-exp-tk", Type: "decision", Title: title,
+				Content: content, Project: "engram", Scope: "project", TopicKey: topicKey,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := s.db.Exec(`UPDATE observations SET expires_at = ? WHERE id = ?`, exp, id); err != nil {
+				t.Fatal(err)
+			}
+			if err := s.SetObservationEmbedding(id, "m1", v); err != nil {
+				t.Fatal(err)
+			}
+			return id
+		}
+		activeID := addDoc("Active Key Doc", "Active token activetok.", "arch/active-key", "")
+		expiredTKID := addDoc("Expired Key Doc", "Expired unique tokexpkey.", "arch/expired-key", "2020-01-01T00:00:00Z")
+		expiredFTSID := addDoc("Expired FTS Doc", "Expired unique tokexpfts.", "", "2020-01-01T00:00:00Z")
+
+		opts := SearchOptions{Project: "engram", Scope: "project", Limit: 5}
+		hasID := func(hits []SearchPreviewResult, want int64) bool {
+			for _, h := range hits {
+				if h.ID == want {
+					return true
+				}
+			}
+			return false
+		}
+
+		expTKHits, meta, err := s.SearchHybridPreviewsContext(ctx, "arch/expired-key", opts)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if meta.SearchMode != SearchModeHybrid {
+			t.Fatalf("expired topic_key search mode = %q (reason=%q), want %q", meta.SearchMode, meta.FallbackReason, SearchModeHybrid)
+		}
+		if hasID(expTKHits, expiredTKID) {
+			t.Errorf("expired topic_key observation %d leaked in hybrid results: %+v", expiredTKID, expTKHits)
+		}
+
+		expFTSHits, meta, err := s.SearchHybridPreviewsContext(ctx, "tokexpfts", opts)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if meta.SearchMode != SearchModeHybrid {
+			t.Fatalf("expired FTS search mode = %q (reason=%q), want %q", meta.SearchMode, meta.FallbackReason, SearchModeHybrid)
+		}
+		if hasID(expFTSHits, expiredFTSID) {
+			t.Errorf("expired FTS observation %d leaked in hybrid results: %+v", expiredFTSID, expFTSHits)
+		}
+
+		actHits, meta, err := s.SearchHybridPreviewsContext(ctx, "arch/active-key", opts)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if meta.SearchMode != SearchModeHybrid {
+			t.Fatalf("active topic_key search mode = %q (reason=%q), want %q", meta.SearchMode, meta.FallbackReason, SearchModeHybrid)
+		}
+		if !hasID(actHits, activeID) {
+			t.Errorf("active topic_key observation %d missing from hybrid results: %+v", activeID, actHits)
+		}
+	})
+
 	t.Run("coverage threshold boundaries and model mismatch", func(t *testing.T) {
 		seed := func(total, sameMod, otherMod int) *Store {
 			s := newTestStore(t)
