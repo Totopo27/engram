@@ -6381,10 +6381,19 @@ func (s *Store) SearchContext(ctx context.Context, query string, opts SearchOpti
 	if err != nil {
 		return nil, err
 	}
+	var idfTerms []idfQueryTerm
+	applyIDFGate := false
+	fetchLimit := limit
+	if opts.MatchMode == "any" && !onlyShort {
+		idfTerms, applyIDFGate = s.shouldApplyIDFCoverageGate(query)
+		if applyIDFGate {
+			fetchLimit = min(max(limit*2, 20), s.cfg.MaxSearchResults)
+		}
+	}
 	if onlyShort {
-		sqlQ, args = buildSearchLIKEQuery(shortTerms, opts, limit)
+		sqlQ, args = buildSearchLIKEQuery(shortTerms, opts, fetchLimit)
 	} else {
-		sqlQ, args = buildSearchFTSQuery(ftsQuery, shortTerms, opts, limit)
+		sqlQ, args = buildSearchFTSQuery(ftsQuery, shortTerms, opts, fetchLimit)
 	}
 	rows, err := s.queryItContextHook(ctx, sqlQ, args...)
 	if err != nil {
@@ -6402,6 +6411,7 @@ func (s *Store) SearchContext(ctx context.Context, query string, opts SearchOpti
 
 	var results []SearchResult
 	results = append(results, directResults...)
+	var ftsResults []SearchResult
 	for rows.Next() {
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -6422,7 +6432,7 @@ func (s *Store) SearchContext(ctx context.Context, query string, opts SearchOpti
 			return nil, err
 		}
 		if !seen[sr.ID] {
-			results = append(results, sr)
+			ftsResults = append(ftsResults, sr)
 		}
 	}
 	if err := rows.Err(); err != nil {
@@ -6434,6 +6444,26 @@ func (s *Store) SearchContext(ctx context.Context, query string, opts SearchOpti
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	if applyIDFGate && len(ftsResults) > 0 {
+		ids := make([]int64, len(ftsResults))
+		for i, sr := range ftsResults {
+			ids[i] = sr.ID
+		}
+		allowed, err := s.filterIDFCoverageIDs(ctx, idfTerms, opts, ids)
+		if err != nil {
+			return nil, err
+		}
+		if allowed != nil {
+			filtered := ftsResults[:0]
+			for _, sr := range ftsResults {
+				if allowed[sr.ID] {
+					filtered = append(filtered, sr)
+				}
+			}
+			ftsResults = filtered
+		}
+	}
+	results = append(results, ftsResults...)
 
 	if len(results) > limit {
 		results = results[:limit]
@@ -6530,10 +6560,19 @@ func (s *Store) SearchPreviewsContext(ctx context.Context, query string, opts Se
 	if err != nil {
 		return nil, err
 	}
+	var idfTerms []idfQueryTerm
+	applyIDFGate := false
+	fetchLimit := limit
+	if opts.MatchMode == "any" && !onlyShort {
+		idfTerms, applyIDFGate = s.shouldApplyIDFCoverageGate(query)
+		if applyIDFGate {
+			fetchLimit = min(max(limit*2, 20), s.cfg.MaxSearchResults)
+		}
+	}
 	if onlyShort {
-		sqlQ, args = buildSearchPreviewLIKEQuery(shortTerms, opts, limit)
+		sqlQ, args = buildSearchPreviewLIKEQuery(shortTerms, opts, fetchLimit)
 	} else {
-		sqlQ, args = buildSearchPreviewFTSQuery(ftsQuery, shortTerms, opts, limit)
+		sqlQ, args = buildSearchPreviewFTSQuery(ftsQuery, shortTerms, opts, fetchLimit)
 	}
 	rows, err := s.queryItContextHook(ctx, sqlQ, args...)
 	if err != nil {
@@ -6549,6 +6588,7 @@ func (s *Store) SearchPreviewsContext(ctx context.Context, query string, opts Se
 		seen[r.ID] = true
 	}
 	results := append([]SearchPreviewResult{}, directResults...)
+	var ftsResults []SearchPreviewResult
 	for rows.Next() {
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -6561,7 +6601,7 @@ func (s *Store) SearchPreviewsContext(ctx context.Context, query string, opts Se
 			return nil, err
 		}
 		if !seen[r.ID] {
-			results = append(results, r)
+			ftsResults = append(ftsResults, r)
 		}
 	}
 	if err := rows.Err(); err != nil {
@@ -6573,6 +6613,26 @@ func (s *Store) SearchPreviewsContext(ctx context.Context, query string, opts Se
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	if applyIDFGate && len(ftsResults) > 0 {
+		ids := make([]int64, len(ftsResults))
+		for i, r := range ftsResults {
+			ids[i] = r.ID
+		}
+		allowed, err := s.filterIDFCoverageIDs(ctx, idfTerms, opts, ids)
+		if err != nil {
+			return nil, err
+		}
+		if allowed != nil {
+			filtered := ftsResults[:0]
+			for _, r := range ftsResults {
+				if allowed[r.ID] {
+					filtered = append(filtered, r)
+				}
+			}
+			ftsResults = filtered
+		}
+	}
+	results = append(results, ftsResults...)
 	if len(results) > limit {
 		results = results[:limit]
 	}
