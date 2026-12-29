@@ -162,15 +162,63 @@ func BenchmarkStoreVectorScan_5000_384d(b *testing.B) {
 	opts := SearchOptions{Project: "vec-bench", Scope: "project"}
 	now := time.Now().UTC()
 	// Warm the bounded generation-fenced cache once so steady-state scan latency is measured.
-	if _, _, _, hits, dimMismatch, err := s.scanVectorsWithCache(ctx, opts, "bench-model", query, 30, 0.0, now); err != nil || dimMismatch || len(hits) != 30 {
-		b.Fatalf("warm scanVectorsWithCache: err=%v dimMismatch=%v len=%d", err, dimMismatch, len(hits))
+	s.SetEmbedder(&fixtureEmbedder{model: "bench-model"})
+	if _, _, _, hits, dimMismatch, _, snap, err := s.scanVectorsWithCache(ctx, opts, "bench-model", query, 30, 0.0, false, now); err != nil || dimMismatch || len(hits) != 30 || snap == nil {
+		b.Fatalf("warm scanVectorsWithCache: err=%v dimMismatch=%v len=%d snapNil=%v", err, dimMismatch, len(hits), snap == nil)
 	}
 	b.ReportAllocs()
 	b.ResetTimer()
 	for range b.N {
-		_, _, _, hits, dimMismatch, err := s.scanVectorsWithCache(ctx, opts, "bench-model", query, 30, 0.0, now)
+		_, _, _, hits, dimMismatch, _, _, err := s.scanVectorsWithCache(ctx, opts, "bench-model", query, 30, 0.0, false, now)
 		if err != nil || dimMismatch || len(hits) != 30 {
 			b.Fatalf("scanVectorsWithCache: err=%v dimMismatch=%v len=%d", err, dimMismatch, len(hits))
+		}
+	}
+}
+
+func BenchmarkVectorScanSelfCalibrated_5000_384d(b *testing.B) {
+	dir := b.TempDir()
+	s, err := New(FallbackConfig(dir))
+	if err != nil {
+		b.Fatalf("store.New: %v", err)
+	}
+	b.Cleanup(func() { _ = s.Close() })
+	if err := s.CreateSession("vec-cal-session", "vec-cal", filepath.Join(dir, "workdir")); err != nil {
+		b.Fatalf("CreateSession: %v", err)
+	}
+	_, blobs, query := makeBenchVectors(5000, 384, 99)
+	ts := Now()
+	if err := s.withTx(func(tx *sql.Tx) error {
+		for i, blob := range blobs {
+			if _, err := tx.Exec(
+				`INSERT INTO observations (sync_id, session_id, type, title, content, project, scope, normalized_hash, revision_count, duplicate_count, created_at, updated_at, embedding, embedding_model, embedding_created_at)
+				 VALUES (?, 'vec-cal-session', 'pattern', ?, ?, 'vec-cal', 'project', ?, 1, 1, ?, ?, ?, 'bench-model', ?)`,
+				fmt.Sprintf("vec-cal-%05d", i),
+				fmt.Sprintf("vec cal title %05d", i),
+				fmt.Sprintf("vec cal content %05d", i),
+				fmt.Sprintf("vec-cal-hash-%05d", i),
+				ts, ts, blob, ts,
+			); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		b.Fatalf("seed vec cal bench store: %v", err)
+	}
+	ctx := context.Background()
+	opts := SearchOptions{Project: "vec-cal", Scope: "project"}
+	now := time.Now().UTC()
+	s.SetEmbedder(&fixtureEmbedder{model: "bench-model"})
+	if _, _, _, _, dimMismatch, stats, snap, err := s.scanVectorsWithCache(ctx, opts, "bench-model", query, 30, 0.0, true, now); err != nil || dimMismatch || !stats.calibrated || snap == nil {
+		b.Fatalf("warm calibrated scan: err=%v dimMismatch=%v stats=%+v snapNil=%v", err, dimMismatch, stats, snap == nil)
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for range b.N {
+		_, _, _, _, dimMismatch, stats, _, err := s.scanVectorsWithCache(ctx, opts, "bench-model", query, 30, 0.0, true, now)
+		if err != nil || dimMismatch || !stats.calibrated {
+			b.Fatalf("calibrated scan: err=%v dimMismatch=%v stats=%+v", err, dimMismatch, stats)
 		}
 	}
 }

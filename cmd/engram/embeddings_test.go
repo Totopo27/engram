@@ -169,3 +169,75 @@ func TestTryStartEmbeddingWorker(t *testing.T) {
 		stop()
 	})
 }
+
+func TestAttachEnvEmbedder_MinScoreOverride(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"model": "ovr-cli",
+			"data":  []map[string]any{{"index": 0, "embedding": []float64{1, 0, 0, 0}}},
+		})
+	}))
+	defer srv.Close()
+
+	seed := func(t *testing.T) (*store.Store, int64) {
+		t.Helper()
+		s, err := store.New(store.FallbackConfig(t.TempDir()))
+		if err != nil {
+			t.Fatalf("store.New: %v", err)
+		}
+		t.Cleanup(func() { _ = s.Close() })
+		if err := s.CreateSession("s-ovr", "proj", t.TempDir()); err != nil {
+			t.Fatalf("CreateSession: %v", err)
+		}
+		id, err := s.AddObservation(store.AddObservationParams{
+			SessionID: "s-ovr",
+			Type:      "pattern",
+			Title:     "Override target",
+			Content:   "Unrelated body words.",
+			Project:   "proj",
+			Scope:     "project",
+		})
+		if err != nil {
+			t.Fatalf("AddObservation: %v", err)
+		}
+		// Cosine similarity with [1, 0, 0, 0] is 0.50.
+		if err := s.SetObservationEmbedding(id, "ovr-cli", []float32{0.5, 0.8660254, 0, 0}); err != nil {
+			t.Fatalf("SetObservationEmbedding: %v", err)
+		}
+		return s, id
+	}
+
+	t.Setenv("ENGRAM_EMBEDDING_URL", srv.URL)
+	t.Setenv("ENGRAM_EMBEDDING_MODEL", "ovr-cli")
+
+	t.Run("high_threshold_filters_0.50_hit", func(t *testing.T) {
+		t.Setenv("ENGRAM_EMBEDDING_MIN_SCORE", "0.95")
+		s, _ := seed(t)
+		attachEnvEmbedder(s)
+		hits, meta, err := s.SearchHybridPreviewsContext(t.Context(), "semantic query", store.SearchOptions{
+			Project: "proj", Scope: "project", Limit: 5,
+		})
+		if err != nil || meta.SearchMode != store.SearchModeHybrid {
+			t.Fatalf("unexpected meta=%+v err=%v", meta, err)
+		}
+		if len(hits) != 0 {
+			t.Fatalf("expected 0 hits with ENGRAM_EMBEDDING_MIN_SCORE=0.95, got %+v", hits)
+		}
+	})
+
+	t.Run("lower_threshold_keeps_0.50_hit", func(t *testing.T) {
+		t.Setenv("ENGRAM_EMBEDDING_MIN_SCORE", "0.40")
+		s, id := seed(t)
+		attachEnvEmbedder(s)
+		hits, meta, err := s.SearchHybridPreviewsContext(t.Context(), "semantic query", store.SearchOptions{
+			Project: "proj", Scope: "project", Limit: 5,
+		})
+		if err != nil || meta.SearchMode != store.SearchModeHybrid {
+			t.Fatalf("unexpected meta=%+v err=%v", meta, err)
+		}
+		if len(hits) != 1 || hits[0].ID != id {
+			t.Fatalf("expected hit %d with ENGRAM_EMBEDDING_MIN_SCORE=0.40, got %+v", id, hits)
+		}
+	})
+}

@@ -379,3 +379,43 @@ func TestEmbedderLiveProvider(t *testing.T) {
 	}
 	t.Logf("live model=%s dims=%d cross-lingual cosine=%.4f", model, len(vecs[0]), cos)
 }
+
+func TestConfigFromEnvMinScore(t *testing.T) {
+	t.Setenv("ENGRAM_EMBEDDING_URL", "http://127.0.0.1:11434")
+	t.Setenv("ENGRAM_EMBEDDING_MODEL", "bge-m3")
+
+	cases := []struct {
+		name    string
+		raw     string
+		wantHas bool
+		wantVal float32
+	}{
+		{name: "unset", raw: "", wantHas: false},
+		{name: "valid_0.55", raw: "0.55", wantHas: true, wantVal: 0.55},
+		{name: "valid_zero", raw: "0", wantHas: true, wantVal: 0},
+		{name: "valid_neg_0.2", raw: "-0.2", wantHas: true, wantVal: -0.2},
+		{name: "valid_one", raw: "1", wantHas: true, wantVal: 1},
+		{name: "valid_neg_one", raw: "-1", wantHas: true, wantVal: -1},
+		{name: "invalid_text", raw: "abc", wantHas: false},
+		{name: "out_of_range_high", raw: "1.5", wantHas: false},
+		{name: "out_of_range_low", raw: "-1.5", wantHas: false},
+		{name: "invalid_nan", raw: "NaN", wantHas: false},
+		{name: "invalid_inf", raw: "Inf", wantHas: false},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("ENGRAM_EMBEDDING_MIN_SCORE", tc.raw)
+			cfg, ok := ConfigFromEnv()
+			if !ok {
+				t.Fatal("expected ConfigFromEnv ok=true")
+			}
+			if cfg.HasMinScore != tc.wantHas {
+				t.Fatalf("HasMinScore = %v, want %v (raw=%q)", cfg.HasMinScore, tc.wantHas, tc.raw)
+			}
+			if tc.wantHas && cfg.MinScore != tc.wantVal {
+				t.Fatalf("MinScore = %v, want %v (raw=%q)", cfg.MinScore, tc.wantVal, tc.raw)
+			}
+		})
+	}
+}

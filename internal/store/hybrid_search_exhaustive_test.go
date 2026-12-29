@@ -110,7 +110,7 @@ func TestP5_HybridCacheVsDirectSQLParity_CorruptEmptyAndFilterEdgeCases(t *testi
 		if err != nil {
 			t.Fatal(err)
 		}
-		cTotal, cEmb, cOther, _, _, err := s.scanVectorsWithCache(ctx, opts, "m1", p5UnitVec(4, 0), 10, minVectorCosine, time.Now().UTC())
+		cTotal, cEmb, cOther, _, _, _, _, err := s.scanVectorsWithCache(ctx, opts, "m1", p5UnitVec(4, 0), 10, minVectorCosine, true, time.Now().UTC())
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -164,7 +164,7 @@ func TestP5_HybridCacheVsDirectSQLParity_CorruptEmptyAndFilterEdgeCases(t *testi
 		if err != nil || meta.SearchMode != SearchModeLexicalFallback || meta.FallbackReason != embed.ReasonDimensionMismatch {
 			t.Errorf("cached corrupt blob got meta=%+v err=%v, want dimension_mismatch", meta, err)
 		}
-		if _, dimErr, err := s.exactVectorScan(ctx, opts, "m1", p5UnitVec(4, 0), 5, minVectorCosine); err != nil || !dimErr {
+		if _, dimErr, _, err := s.exactVectorScan(ctx, opts, "m1", p5UnitVec(4, 0), 5, minVectorCosine, true); err != nil || !dimErr {
 			t.Errorf("direct SQL corrupt blob dimMismatch=%v err=%v, want true", dimErr, err)
 		}
 
@@ -183,7 +183,7 @@ func TestP5_HybridCacheVsDirectSQLParity_CorruptEmptyAndFilterEdgeCases(t *testi
 				t.Errorf("NaN blob leaked non-finite rank: %+v (meta=%+v)", h, meta)
 			}
 		}
-		sqlHits, _, err := s.exactVectorScan(ctx, opts, "m1", p5UnitVec(4, 0), 5, minVectorCosine)
+		sqlHits, _, _, err := s.exactVectorScan(ctx, opts, "m1", p5UnitVec(4, 0), 5, minVectorCosine, true)
 		if err != nil || len(sqlHits) != 0 {
 			t.Errorf("exactVectorScan NaN blob returned hits=%+v err=%v", sqlHits, err)
 		}
@@ -221,11 +221,11 @@ func TestP5_HybridCacheVsDirectSQLParity_CorruptEmptyAndFilterEdgeCases(t *testi
 		if err != nil {
 			t.Fatal(err)
 		}
-		sqlHits, _, err := s.exactVectorScan(ctx, opts, "m1", p5UnitVec(4, 0), 10, minVectorCosine)
+		sqlHits, _, _, err := s.exactVectorScan(ctx, opts, "m1", p5UnitVec(4, 0), 10, minVectorCosine, true)
 		if err != nil {
 			t.Fatal(err)
 		}
-		cTotal, cEmb, cOther, cHits, _, err := s.scanVectorsWithCache(ctx, opts, "m1", p5UnitVec(4, 0), 10, minVectorCosine, time.Now().UTC())
+		cTotal, cEmb, cOther, cHits, _, _, _, err := s.scanVectorsWithCache(ctx, opts, "m1", p5UnitVec(4, 0), 10, minVectorCosine, true, time.Now().UTC())
 		if err != nil {
 			t.Fatal(err)
 		}

@@ -98,10 +98,12 @@ type Embedder interface {
 
 // Config configures the optional OpenAI-compatible HTTP embedding client.
 type Config struct {
-	URL     string
-	Model   string
-	APIKey  string
-	Timeout time.Duration
+	URL         string
+	Model       string
+	APIKey      string
+	Timeout     time.Duration
+	MinScore    float32
+	HasMinScore bool
 }
 
 // ConfigFromEnv loads opt-in embedding configuration from environment variables.
@@ -118,11 +120,21 @@ func ConfigFromEnv() (Config, bool) {
 			timeout = time.Duration(ms) * time.Millisecond
 		}
 	}
+	var minScore float32
+	hasMinScore := false
+	if rawMin := strings.TrimSpace(os.Getenv("ENGRAM_EMBEDDING_MIN_SCORE")); rawMin != "" {
+		if v, err := strconv.ParseFloat(rawMin, 32); err == nil && !math.IsNaN(v) && !math.IsInf(v, 0) && v >= -1.0 && v <= 1.0 {
+			minScore = float32(v)
+			hasMinScore = true
+		}
+	}
 	return Config{
-		URL:     rawURL,
-		Model:   model,
-		APIKey:  strings.TrimSpace(os.Getenv("ENGRAM_EMBEDDING_API_KEY")),
-		Timeout: timeout,
+		URL:         rawURL,
+		Model:       model,
+		APIKey:      strings.TrimSpace(os.Getenv("ENGRAM_EMBEDDING_API_KEY")),
+		Timeout:     timeout,
+		MinScore:    minScore,
+		HasMinScore: hasMinScore,
 	}, true
 }
 

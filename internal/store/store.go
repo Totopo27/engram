@@ -940,11 +940,13 @@ type Store struct {
 	hooks                   storeHooks
 	readinessDB             *sql.DB
 
-	embedderMu    sync.RWMutex
-	embedder      embed.Embedder
-	embeddingWake func()
-	vectorCacheMu sync.Mutex
-	vectorCache   *vectorScanCache
+	embedderMu     sync.RWMutex
+	embedder       embed.Embedder
+	hasMinVecScore bool
+	minVecScore    float32
+	embeddingWake  func()
+	vectorCacheMu  sync.Mutex
+	vectorCache    *vectorScanCache
 
 	repairMu        sync.Mutex
 	repairDone      bool

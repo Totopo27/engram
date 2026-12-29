@@ -2043,9 +2043,11 @@ Hybrid search is disabled by default (zero external dependencies, zero backgroun
 | `ENGRAM_EMBEDDING_TIMEOUT_MS` | No | Per-query HTTP timeout in milliseconds (default: `300`) |
 | `ENGRAM_EMBEDDING_API_KEY` | No | Optional Bearer token for the embedding endpoint |
 | `ENGRAM_EMBEDDING_ASYNC` | No | Background worker in `engram serve` / `engram mcp` (enabled when URL + model are set; set to `0`/`false`/`off`/`no` to disable) |
+| `ENGRAM_EMBEDDING_MIN_SCORE` | No | Optional fixed minimum cosine similarity in `[-1, 1]` overriding self-calibrated vector abstention (default: unset / self-calibrated) |
 
 - **Local-only storage**: embeddings are written only to the local SQLite `embedding`, `embedding_model`, and `embedding_created_at` columns and are never enqueued to `sync_mutations`.
 - **Backfill & background worker**: run `engram embeddings backfill [--project P|--all] [--batch-size N]` to populate existing active observations; when enabled in `engram serve` or `engram mcp`, the background worker embeds newly saved observations asynchronously with optimistic CAS guards and exponential backoff.
+- **Self-calibrated abstention**: for stores with at least `20` embedded rows, hybrid search computes a robust per-query threshold `median + k(N)·max(1.4826·MAD, median - Q16)` (`alpha = 0.05`, `k ∈ [3.0, 4.6]`) so anisotropic models (`nomic-embed-text`, `bge-m3`, `qwen3-embedding`) do not flood results with weak noise hits. Smaller stores fall back to cosine `0.25`. When all primary channels (`vecHits`, `fullMatchIDs`, `directTopicKey`) are empty, remaining OR-only lexical hits with embeddings below the corroboration threshold are dropped. Set `ENGRAM_EMBEDDING_MIN_SCORE` to override with a fixed cosine cutoff.
 - **HTTP/MCP parity & explicit fallback**: both MCP `mem_search` and HTTP `GET /search` (compact and full response formats) use hybrid FTS5 + exact cosine scan with RRF (`k=60`). When the provider is unavailable, times out, returns mismatched dimensions/models, or coverage is below 50%, search degrades cleanly to FTS5 and compact responses include `search_mode: "lexical_fallback"` and `fallback_reason`.
 
 ---

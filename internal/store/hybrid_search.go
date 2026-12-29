@@ -81,16 +81,45 @@ type BackfillResult struct {
 }
 
 // SetEmbedder attaches an optional Embedder for hybrid search.
-// Passing nil disables hybrid search and drops any cached vectors.
+// Passing nil disables hybrid search, clears any vector min-score override, and drops cached vectors.
 func (s *Store) SetEmbedder(e embed.Embedder) {
 	s.embedderMu.Lock()
 	s.embedder = e
+	if e == nil {
+		s.hasMinVecScore = false
+		s.minVecScore = 0
+	}
 	s.embedderMu.Unlock()
 	if e == nil {
 		s.vectorCacheMu.Lock()
 		s.vectorCache = nil
 		s.vectorCacheMu.Unlock()
 	}
+}
+
+// SetVectorMinScore configures an optional fixed cosine threshold in [-1, 1]
+// overriding self-calibrated vector abstention. Passing enabled=false restores
+// self-calibration; non-finite or out-of-range values are ignored when enabled.
+func (s *Store) SetVectorMinScore(minScore float32, enabled bool) {
+	s.embedderMu.Lock()
+	defer s.embedderMu.Unlock()
+	if !enabled {
+		s.hasMinVecScore = false
+		s.minVecScore = 0
+		return
+	}
+	v := float64(minScore)
+	if math.IsNaN(v) || math.IsInf(v, 0) || v < -1.0 || v > 1.0 {
+		return
+	}
+	s.hasMinVecScore = true
+	s.minVecScore = minScore
+}
+
+func (s *Store) vectorMinScoreOverride() (float32, bool) {
+	s.embedderMu.RLock()
+	defer s.embedderMu.RUnlock()
+	return s.minVecScore, s.hasMinVecScore
 }
 
 // Embedder returns the currently attached Embedder, or nil when disabled.
@@ -393,9 +422,22 @@ func (s *Store) SearchHybridPreviewsContext(ctx context.Context, query string, o
 	poolSize := min(max(defaultHybridPoolMin, limit*3), maxHybridPoolSize)
 	now := time.Now().UTC()
 
-	totalEligible, embeddedCount, otherModelCount, vecHits, dimMismatch, err := s.scanVectorsWithCache(ctx, opts, model, queryVec, poolSize, minVectorCosine, now)
+	overrideScore, hasOverride := s.vectorMinScoreOverride()
+	scanMinCos := float32(minVectorCosine)
+	calibrate := true
+	if hasOverride {
+		scanMinCos = overrideScore
+		calibrate = false
+	}
+
+	totalEligible, embeddedCount, otherModelCount, vecHits, dimMismatch, vecStats, vecSnap, err := s.scanVectorsWithCache(ctx, opts, model, queryVec, poolSize, scanMinCos, calibrate, now)
 	if err != nil {
 		return nil, SearchMeta{}, err
+	}
+	if hasOverride {
+		vecStats.calibrated = true
+		vecStats.threshold = overrideScore
+		vecStats.corrobThreshold = overrideScore
 	}
 	if embeddedCount == 0 {
 		if otherModelCount > 0 {
@@ -415,9 +457,29 @@ func (s *Store) SearchHybridPreviewsContext(ctx context.Context, query string, o
 		return nil, SearchMeta{}, err
 	}
 
+	vecRank := make(map[int64]int, len(vecHits))
+	for i, hit := range vecHits {
+		vecRank[hit.id] = i + 1
+	}
+
+	isSymbol := isCodeOrSymbolQuery(query)
+	if vecStats.calibrated && !isSymbol && len(vecHits) == 0 && len(fullMatchIDs) == 0 && len(directTopicKey) == 0 && len(ftsIDs) > 0 {
+		candCos, cosErr := s.lookupCandidateCosines(ctx, vecSnap, model, queryVec, ftsIDs)
+		if cosErr != nil {
+			return nil, SearchMeta{}, cosErr
+		}
+		filteredFTS := make([]int64, 0, len(ftsIDs))
+		for _, id := range ftsIDs {
+			if cos, ok := candCos[id]; ok && cos < vecStats.corrobThreshold {
+				continue
+			}
+			filteredFTS = append(filteredFTS, id)
+		}
+		ftsIDs = filteredFTS
+	}
+
 	// Collect unique candidate IDs from both ranked lists.
 	ftsRank := make(map[int64]int, len(ftsIDs))
-	vecRank := make(map[int64]int, len(vecHits))
 	candidateIDs := make([]int64, 0, len(ftsIDs)+len(vecHits))
 	seen := make(map[int64]bool, len(ftsIDs)+len(vecHits))
 	for i, id := range ftsIDs {
@@ -427,8 +489,7 @@ func (s *Store) SearchHybridPreviewsContext(ctx context.Context, query string, o
 			candidateIDs = append(candidateIDs, id)
 		}
 	}
-	for i, hit := range vecHits {
-		vecRank[hit.id] = i + 1
+	for _, hit := range vecHits {
 		if !seen[hit.id] {
 			seen[hit.id] = true
 			candidateIDs = append(candidateIDs, hit.id)
@@ -450,7 +511,6 @@ func (s *Store) SearchHybridPreviewsContext(ctx context.Context, query string, o
 		return nil, SearchMeta{}, err
 	}
 
-	isSymbol := isCodeOrSymbolQuery(query)
 	type fusedItem struct {
 		result  SearchPreviewResult
 		score   float64
@@ -697,22 +757,23 @@ func (s *Store) scanVectorsWithCache(
 	queryVec []float32,
 	k int,
 	minCosine float32,
+	calibrate bool,
 	now time.Time,
-) (total, embedded, otherModel int, hits []scoredVecHit, dimMismatch bool, err error) {
-	snap, err := s.loadVectorScanCache(ctx, model)
+) (total, embedded, otherModel int, hits []scoredVecHit, dimMismatch bool, stats vectorDistStats, snap *vectorScanCache, err error) {
+	snap, err = s.loadVectorScanCache(ctx, model)
 	if err != nil {
-		return 0, 0, 0, nil, false, err
+		return 0, 0, 0, nil, false, vectorDistStats{}, nil, err
 	}
 	if snap == nil {
 		total, embedded, otherModel, err = s.countEmbeddingCoverage(ctx, opts, model)
 		if err != nil {
-			return 0, 0, 0, nil, false, err
+			return 0, 0, 0, nil, false, vectorDistStats{}, nil, err
 		}
 		if embedded == 0 || (total > 0 && embedded*2 < total) {
-			return total, embedded, otherModel, nil, false, nil
+			return total, embedded, otherModel, nil, false, vectorDistStats{}, nil, nil
 		}
-		hits, dimMismatch, err = s.exactVectorScan(ctx, opts, model, queryVec, k, minCosine)
-		return total, embedded, otherModel, hits, dimMismatch, err
+		hits, dimMismatch, stats, err = s.exactVectorScan(ctx, opts, model, queryVec, k, minCosine, calibrate)
+		return total, embedded, otherModel, hits, dimMismatch, stats, nil, err
 	}
 
 	wantScope := ""
@@ -721,6 +782,10 @@ func (s *Store) scanVectorsWithCache(
 	}
 	qLen := len(queryVec)
 	top := make([]scoredVecHit, 0, max(1, min(k, 64)))
+	var allCosines []float32
+	if calibrate {
+		allCosines = make([]float32, 0, len(snap.entries))
+	}
 
 	for i := range snap.entries {
 		e := &snap.entries[i]
@@ -755,7 +820,12 @@ func (s *Store) scanVectorsWithCache(
 				dimMismatch = true
 				continue
 			}
-			if math.IsNaN(float64(cos)) || math.IsInf(float64(cos), 0) || cos < minCosine {
+			if math.IsNaN(float64(cos)) || math.IsInf(float64(cos), 0) {
+				continue
+			}
+			if calibrate {
+				allCosines = append(allCosines, cos)
+			} else if cos < minCosine {
 				continue
 			}
 			top = insertTopK(top, scoredVecHit{id: e.id, cos: cos}, k)
@@ -764,12 +834,18 @@ func (s *Store) scanVectorsWithCache(
 		}
 	}
 	if embedded == 0 || (total > 0 && embedded*2 < total) {
-		return total, embedded, otherModel, nil, false, nil
+		return total, embedded, otherModel, nil, false, vectorDistStats{}, snap, nil
 	}
 	if dimMismatch {
-		return total, embedded, otherModel, nil, true, nil
+		return total, embedded, otherModel, nil, true, vectorDistStats{}, snap, nil
 	}
-	return total, embedded, otherModel, top, false, nil
+	if calibrate {
+		stats = computeAdaptiveVectorThreshold(allCosines, minCosine)
+		top = filterTopHitsByThreshold(top, stats.threshold)
+	} else {
+		stats = vectorDistStats{calibrated: false, n: embedded, threshold: minCosine, corrobThreshold: minCosine}
+	}
+	return total, embedded, otherModel, top, false, stats, snap, nil
 }
 
 func insertTopK(top []scoredVecHit, hit scoredVecHit, k int) []scoredVecHit {
@@ -847,40 +923,117 @@ func (s *Store) countEmbeddingCoverage(ctx context.Context, opts SearchOptions, 
 	return total, embedded, otherModel, err
 }
 
-func (s *Store) exactVectorScan(ctx context.Context, opts SearchOptions, model string, queryVec []float32, k int, minCosine float32) ([]scoredVecHit, bool, error) {
+func (s *Store) exactVectorScan(ctx context.Context, opts SearchOptions, model string, queryVec []float32, k int, minCosine float32, calibrate bool) ([]scoredVecHit, bool, vectorDistStats, error) {
 	sqlQ := `SELECT id, embedding FROM observations WHERE deleted_at IS NULL AND embedding IS NOT NULL AND length(embedding) > 0 AND embedding_model = ?`
 	args := []any{model}
 	sqlQ, args = appendHybridFilterSQL(sqlQ, args, opts, "")
 
 	rows, err := s.db.QueryContext(ctx, sqlQ, args...)
 	if err != nil {
-		return nil, false, err
+		return nil, false, vectorDistStats{}, err
 	}
 	defer func() { _ = rows.Close() }()
 
 	top := make([]scoredVecHit, 0, max(1, min(k, 64)))
+	var allCosines []float32
 	for rows.Next() {
 		if err := ctx.Err(); err != nil {
-			return nil, false, err
+			return nil, false, vectorDistStats{}, err
 		}
 		var id int64
 		var blob []byte
 		if err := rows.Scan(&id, &blob); err != nil {
-			return nil, false, err
+			return nil, false, vectorDistStats{}, err
 		}
 		cos, ok := embed.DotProductLEBytes(queryVec, blob)
 		if !ok {
-			return nil, true, nil
+			return nil, true, vectorDistStats{}, nil
 		}
-		if math.IsNaN(float64(cos)) || math.IsInf(float64(cos), 0) || cos < minCosine {
+		if math.IsNaN(float64(cos)) || math.IsInf(float64(cos), 0) {
+			continue
+		}
+		if calibrate {
+			allCosines = append(allCosines, cos)
+		} else if cos < minCosine {
 			continue
 		}
 		top = insertTopK(top, scoredVecHit{id: id, cos: cos}, k)
 	}
 	if err := rows.Err(); err != nil {
-		return nil, false, err
+		return nil, false, vectorDistStats{}, err
 	}
-	return top, false, nil
+	var stats vectorDistStats
+	if calibrate {
+		stats = computeAdaptiveVectorThreshold(allCosines, minCosine)
+		top = filterTopHitsByThreshold(top, stats.threshold)
+	} else {
+		stats = vectorDistStats{calibrated: false, n: len(top), threshold: minCosine, corrobThreshold: minCosine}
+	}
+	return top, false, stats, nil
+}
+
+func (s *Store) lookupCandidateCosines(
+	ctx context.Context,
+	snap *vectorScanCache,
+	model string,
+	queryVec []float32,
+	ids []int64,
+) (map[int64]float32, error) {
+	if len(ids) == 0 {
+		return nil, nil
+	}
+	want := make(map[int64]bool, len(ids))
+	for _, id := range ids {
+		want[id] = true
+	}
+	out := make(map[int64]float32, len(ids))
+	if snap != nil {
+		qLen := len(queryVec)
+		for i := range snap.entries {
+			e := &snap.entries[i]
+			if !want[e.id] || !e.hasSameMod || e.vecLen != qLen || e.vecOffset < 0 {
+				continue
+			}
+			vec := snap.vecSlab[e.vecOffset : e.vecOffset+qLen]
+			cos, err := embed.DotProduct(queryVec, vec)
+			if err != nil || math.IsNaN(float64(cos)) || math.IsInf(float64(cos), 0) {
+				continue
+			}
+			out[e.id] = cos
+		}
+		return out, nil
+	}
+	placeholders := make([]string, len(ids))
+	args := make([]any, 0, len(ids)+1)
+	args = append(args, model)
+	for i, id := range ids {
+		placeholders[i] = "?"
+		args = append(args, id)
+	}
+	sqlQ := `SELECT id, embedding FROM observations
+		WHERE deleted_at IS NULL AND embedding IS NOT NULL AND length(embedding) > 0 AND embedding_model = ?
+		AND id IN (` + strings.Join(placeholders, ",") + `)`
+	rows, err := s.db.QueryContext(ctx, sqlQ, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	for rows.Next() {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		var id int64
+		var blob []byte
+		if err := rows.Scan(&id, &blob); err != nil {
+			return nil, err
+		}
+		cos, ok := embed.DotProductLEBytes(queryVec, blob)
+		if !ok || math.IsNaN(float64(cos)) || math.IsInf(float64(cos), 0) {
+			continue
+		}
+		out[id] = cos
+	}
+	return out, rows.Err()
 }
 
 func (s *Store) searchLexicalIDPool(ctx context.Context, query string, opts SearchOptions, poolSize int) (ids []int64, directTopicKey map[int64]bool, fullMatchIDs map[int64]bool, err error) {

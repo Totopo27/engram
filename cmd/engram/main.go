@@ -4303,6 +4303,9 @@ Environment:
   ENGRAM_EMBEDDING_ASYNC
                      Background embedding worker in serve/mcp (default: enabled when URL+model
                      are set; set to 0/false to disable background embedding).
+  ENGRAM_EMBEDDING_MIN_SCORE
+                     Optional fixed minimum cosine similarity in [-1, 1] overriding
+                     self-calibrated vector abstention (default: unset/self-calibrated).
   ENGRAM_DATA_DIR    Engram CLI data directory. Empty or whitespace-only values use the
                      platform default; nonblank values are used as provided (default: ~/.engram)
   ENGRAM_PORT        Override HTTP server port (default: 7437)

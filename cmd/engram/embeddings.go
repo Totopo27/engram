@@ -29,6 +29,9 @@ func attachEnvEmbedder(s *store.Store) {
 	}
 	if e, ok := newEmbedderFromEnv(); ok {
 		s.SetEmbedder(e)
+		if cfg, ok := embed.ConfigFromEnv(); ok && cfg.HasMinScore {
+			s.SetVectorMinScore(cfg.MinScore, true)
+		}
 	}
 }
 
@@ -71,7 +74,8 @@ Environment:
   ENGRAM_EMBEDDING_MODEL       Embedding model identifier (required)
   ENGRAM_EMBEDDING_TIMEOUT_MS  HTTP timeout per request in ms (default: 300)
   ENGRAM_EMBEDDING_API_KEY     Optional Bearer token
-  ENGRAM_EMBEDDING_ASYNC       Background embedding worker in serve/mcp (default: enabled when URL+model set; 0/false disables)`)
+  ENGRAM_EMBEDDING_ASYNC       Background embedding worker in serve/mcp (default: enabled when URL+model set; 0/false disables)
+  ENGRAM_EMBEDDING_MIN_SCORE   Optional fixed minimum cosine in [-1, 1] overriding self-calibrated abstention`)
 }
 
 func cmdEmbeddings(cfg store.Config) {
