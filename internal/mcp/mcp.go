@@ -538,6 +538,9 @@ func registerToolsWithQueue(srv *server.MCPServer, s *store.Store, cfg MCPConfig
 				mcp.WithNumber("limit",
 					mcp.Description("Max results (default: 10, max: 20)"),
 				),
+				mcp.WithBoolean("include_expired",
+					mcp.Description("Include observations whose expires_at timestamp has passed (default: false)."),
+				),
 			),
 			handleSearch(s, cfg, activity),
 		)
@@ -626,6 +629,12 @@ Examples:
 				mcp.WithString("org",
 					mcp.Description("Optional org — a free-text grouping axis orthogonal to scope. Overrides the org inherited from .engram/config.json for the current directory, if any."),
 				),
+				mcp.WithString("ttl",
+					mcp.Description("Optional ephemeral time-to-live (e.g. \"24h\", \"7d\", \"30d\"). Cannot be combined with expires_at."),
+				),
+				mcp.WithString("expires_at",
+					mcp.Description("Optional RFC3339 expiration timestamp for ephemeral observations. Cannot be combined with ttl."),
+				),
 				mcp.WithString("project_choice_reason",
 					mcp.Description("Must be user_selected_after_ambiguous_project, and only after the user explicitly chose one of available_projects from an ambiguous_project error."),
 				),
@@ -676,6 +685,12 @@ Examples:
 				),
 				mcp.WithString("topic_key",
 					mcp.Description("New topic key (normalized internally)"),
+				),
+				mcp.WithString("ttl",
+					mcp.Description("Optional ephemeral time-to-live (e.g. \"24h\", \"7d\", \"30d\"). Cannot be combined with expires_at."),
+				),
+				mcp.WithString("expires_at",
+					mcp.Description("Optional RFC3339 expiration timestamp; empty string clears expiry. Cannot be combined with ttl."),
 				),
 			),
 			queuedWriteHandler(writeQueue, handleUpdate(s, cfg)),
@@ -845,6 +860,9 @@ Examples:
 				),
 				mcp.WithBoolean("compact",
 					mcp.Description("Drop the inline content preview from observation bullets to save tokens."),
+				),
+				mcp.WithBoolean("include_expired",
+					mcp.Description("Include observations whose expires_at timestamp has passed (default: false)."),
 				),
 				// JW7: the old limit param was removed because handleContext never
 				// read it; max_bytes and compact ARE read and forwarded to
@@ -1374,6 +1392,7 @@ func handleSearch(s *store.Store, cfg MCPConfig, activity *SessionActivity) serv
 		matchMode, _ := req.GetArguments()["match_mode"].(string)
 		responseFormat, _ := req.GetArguments()["response_format"].(string)
 		allProjects := boolArg(req, "all_projects", false)
+		includeExpired := boolArg(req, "include_expired", false)
 		limit := intArg(req, "limit", 10)
 
 		// Validate match_mode before any project resolution or DB work.
@@ -1417,12 +1436,13 @@ func handleSearch(s *store.Store, cfg MCPConfig, activity *SessionActivity) serv
 		activity.RecordToolCall(sessionID)
 
 		results, relationsMap, err := agentops.SearchPreviews(ctx, s, query, store.SearchOptions{
-			Type:      typ,
-			Project:   searchProject,
-			Scope:     scope,
-			Org:       org,
-			Limit:     limit,
-			MatchMode: matchMode,
+			Type:           typ,
+			Project:        searchProject,
+			Scope:          scope,
+			Org:            org,
+			Limit:          limit,
+			MatchMode:      matchMode,
+			IncludeExpired: includeExpired,
 		})
 		if err != nil {
 			return mcp.NewToolResultError(fmt.Sprintf("Search error: %s. Try simpler keywords.", err)), nil
@@ -1488,6 +1508,11 @@ func handleSearch(s *store.Store, cfg MCPConfig, activity *SessionActivity) serv
 			}
 			if r.ReviewAfter != nil {
 				entry["review_after"] = *r.ReviewAfter
+			}
+			if rels, ok := relationsMap[r.SyncID]; ok {
+				if supID := store.ActiveSupersededByID(rels); supID > 0 {
+					entry["superseded_by"] = supID
+				}
 			}
 			structuredResults = append(structuredResults, entry)
 
@@ -1654,6 +1679,24 @@ func handleSaveWithSessionGuidance(s *store.Store, cfg MCPConfig, activity *Sess
 		org, _ := req.GetArguments()["org"].(string)
 		org = strings.TrimSpace(org)
 		projectChoice, _ := req.GetArguments()["project"].(string)
+		var ttlArg, expiresAtArg string
+		if raw, present := req.GetArguments()["ttl"]; present {
+			v, ok := raw.(string)
+			if !ok {
+				return mcp.NewToolResultError("ttl must be a string"), nil
+			}
+			ttlArg = v
+		}
+		if raw, present := req.GetArguments()["expires_at"]; present {
+			v, ok := raw.(string)
+			if !ok {
+				return mcp.NewToolResultError("expires_at must be a string"), nil
+			}
+			expiresAtArg = v
+		}
+		if _, err := store.ResolveExpiresAt(ttlArg, expiresAtArg, time.Now().UTC()); err != nil {
+			return mcp.NewToolResultError("Failed to save: " + err.Error()), nil
+		}
 		var capturePrompt *bool
 		if value, present := req.GetArguments()["capture_prompt"]; present {
 			option, ok := value.(bool)
@@ -1748,6 +1791,8 @@ func handleSaveWithSessionGuidance(s *store.Store, cfg MCPConfig, activity *Sess
 			Scope:             scope,
 			TopicKey:          topicKey,
 			Org:               org,
+			TTL:               ttlArg,
+			ExpiresAt:         expiresAtArg,
 		}, opts)
 		if timing != nil {
 			timing.saved = err == nil
@@ -1901,6 +1946,20 @@ func handleUpdate(s *store.Store, _ MCPConfig) server.ToolHandlerFunc {
 		}
 		if v, ok := req.GetArguments()["topic_key"].(string); ok {
 			update.TopicKey = &v
+		}
+		if raw, present := req.GetArguments()["ttl"]; present {
+			v, ok := raw.(string)
+			if !ok {
+				return mcp.NewToolResultError("ttl must be a string"), nil
+			}
+			update.TTL = &v
+		}
+		if raw, present := req.GetArguments()["expires_at"]; present {
+			v, ok := raw.(string)
+			if !ok {
+				return mcp.NewToolResultError("expires_at must be a string"), nil
+			}
+			update.ExpiresAt = &v
 		}
 
 		var truncation *store.TruncationMetadata
@@ -2256,6 +2315,7 @@ func handleContext(s *store.Store, cfg MCPConfig, activity *SessionActivity) ser
 		scope, _ := req.GetArguments()["scope"].(string)
 		compact, _ := req.GetArguments()["compact"].(bool)
 		olderHistory, _ := req.GetArguments()["older_history"].(bool)
+		includeExpired := boolArg(req, "include_expired", false)
 
 		// Resolve project: validate override or auto-detect (REQ-310, REQ-311)
 		detRes, err := resolveReadProjectWithProcessOverride(s, projectOverride, cfg.DefaultProject)
@@ -2301,10 +2361,11 @@ func handleContext(s *store.Store, cfg MCPConfig, activity *SessionActivity) ser
 			contextBudget = 1
 		}
 		contextResult, err := contextHistoryFormatter(ctx, s, contextProject, scope, store.ContextOptions{
-			MaxBytes:     contextBudget,
-			Pinned:       memContextMaxPinned,
-			Compact:      compact,
-			OlderHistory: olderHistory,
+			MaxBytes:       contextBudget,
+			Pinned:         memContextMaxPinned,
+			Compact:        compact,
+			OlderHistory:   olderHistory,
+			IncludeExpired: includeExpired,
 		})
 		if err != nil {
 			return mcp.NewToolResultError("Failed to get context: " + err.Error()), nil
@@ -2517,6 +2578,29 @@ func handleGetObservation(s *store.Store, cfg MCPConfig, activities ...*SessionA
 		)
 
 		extra := map[string]any{}
+		if obs.SyncID != "" {
+			if relMap, relErr := s.GetRelationsForObservationsContext(ctx, []string{obs.SyncID}); relErr == nil {
+				if summary := store.BuildRelationsSummary(relMap[obs.SyncID], store.MaxRelationsSummaryTotal); summary != nil {
+					extra["relations_summary"] = summary
+					if len(summary.SupersededBy) > 0 {
+						ids := make([]string, 0, len(summary.SupersededBy))
+						for _, n := range summary.SupersededBy {
+							ids = append(ids, fmt.Sprintf("#%d", n.ID))
+						}
+						result += "\nSuperseded by: " + strings.Join(ids, ", ")
+					}
+					if len(summary.ConflictsWith) > 0 {
+						ids := make([]string, 0, len(summary.ConflictsWith))
+						for _, n := range summary.ConflictsWith {
+							ids = append(ids, fmt.Sprintf("#%d", n.ID))
+						}
+						result += "\nConflicts with: " + strings.Join(ids, ", ")
+					}
+				}
+			} else if errors.Is(relErr, context.Canceled) || errors.Is(relErr, context.DeadlineExceeded) {
+				return mcp.NewToolResultError(relErr.Error()), nil
+			}
+		}
 		if boolArg(req, "include_history", false) {
 			// Bounded paginated history (#1286): a single page of the most recent
 			// versions (or the page continuing before an emitted history_cursor),

@@ -45,6 +45,9 @@ func CompactSearchProjection(results []SearchPreviewResult, relations map[string
 		}
 		if rels, ok := relations[r.SyncID]; ok {
 			entry["relations"] = map[string]any{"as_source": rels.AsSource, "as_target": rels.AsTarget}
+			if supID := ActiveSupersededByID(rels); supID > 0 {
+				entry["superseded_by"] = supID
+			}
 		}
 		entries = append(entries, entry)
 	}

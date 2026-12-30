@@ -57,7 +57,8 @@ func historyPeriods(now time.Time) []historyPeriod {
 
 // The transaction pins recent membership, aggregates and bounded title reads to
 // one SQLite snapshot. Old content bodies are never selected.
-func (s *Store) contextHistory(ctx context.Context, project, scope string, limit int, now time.Time, compact bool) ([]Observation, []historyGroup, error) {
+func (s *Store) contextHistory(ctx context.Context, project, scope string, limit int, now time.Time, compact bool, includeExpired ...bool) ([]Observation, []historyGroup, error) {
+	showExpired := len(includeExpired) > 0 && includeExpired[0]
 	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
 		return nil, nil, err
@@ -67,6 +68,10 @@ func (s *Store) contextHistory(ctx context.Context, project, scope string, limit
 	project, _ = NormalizeProject(project)
 	filter := "deleted_at IS NULL AND pinned = 0"
 	args := []any{}
+	if !showExpired {
+		filter += " AND (expires_at IS NULL OR expires_at = '' OR expires_at > ?)"
+		args = append(args, now.UTC().Format(time.RFC3339))
+	}
 	if project != "" {
 		filter += " AND LOWER(project) = ?"
 		args = append(args, project)
