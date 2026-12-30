@@ -44,7 +44,9 @@ func saveCandidateTerms(title string) []string {
 			continue
 		}
 		switch term {
-		case "a", "an", "the", "and", "or", "for", "to", "of", "in", "on", "with", "from", "by", "at", "as", "is", "are", "be", "was", "were", "we", "it", "this", "that", "use", "used", "using", "add", "added", "update", "updated", "fix", "fixed", "implement", "implemented":
+		case "a", "an", "the", "and", "or", "for", "to", "of", "in", "on", "with", "from", "by", "at", "as", "is", "are", "be", "was", "were", "we", "it", "this", "that", "use", "used", "using", "add", "added", "update", "updated", "fix", "fixed", "implement", "implemented",
+			"el", "la", "los", "las", "un", "una", "unos", "unas", "de", "del", "al", "y", "o", "en", "con", "por", "para", "sobre", "entre", "desde", "hasta", "hacia", "como", "que", "es", "son", "ser", "fue", "este", "esta", "estos", "estas", "ese", "esa", "su", "sus", "se", "lo", "le", "les",
+			"usar", "usado", "usando", "agregar", "agregado", "añadir", "añadido", "actualizar", "actualizado", "corregir", "corregido", "implementar", "implementado", "ajustar", "ajustado", "cambiar", "cambiado", "eliminar", "eliminado", "revisar", "documentar":
 			continue
 		}
 		terms[term] = struct{}{}
