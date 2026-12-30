@@ -24,8 +24,10 @@ import (
 	"sync"
 	"time"
 
+	"github.com/Gentleman-Programming/engram/v3/internal/cloud/chunkcodec"
 	"github.com/Gentleman-Programming/engram/v3/internal/cloud/constants"
 	"github.com/Gentleman-Programming/engram/v3/internal/cloud/syncguidance"
+	"github.com/Gentleman-Programming/engram/v3/internal/secrets"
 	"github.com/Gentleman-Programming/engram/v3/internal/store"
 )
 
@@ -112,13 +114,29 @@ type promptPreflightError struct{ err error }
 func (e *promptPreflightError) Error() string { return e.err.Error() }
 func (e *promptPreflightError) Unwrap() error { return e.err }
 
+// secretPreflightError means an outbound mutation was held back because secret
+// scanning detected credentials. It never contains raw secret values.
+type secretPreflightError struct {
+	entity    string
+	entityKey string
+	detectors []string
+}
+
+func (e *secretPreflightError) Error() string {
+	dets := strings.Join(e.detectors, ", ")
+	if dets == "" {
+		dets = "unknown"
+	}
+	return fmt.Sprintf("secret egress blocked for %s/%s (detectors: %s); run 'engram scrub' to redact local secrets", e.entity, e.entityKey, dets)
+}
+
 // Only a tree made entirely of known per-entry denials may bypass the push gate.
 func safeOutboundBlock(err error) bool {
 	if err == nil {
 		return false
 	}
 	switch e := err.(type) {
-	case *nonEnrolledPendingError, *promptPreflightError:
+	case *nonEnrolledPendingError, *promptPreflightError, *secretPreflightError:
 		return true
 	case interface{ Unwrap() []error }:
 		children := e.Unwrap()
@@ -204,9 +222,10 @@ type Config struct {
 	PollInterval           time.Duration // periodic freshness check while idle
 	PushBatchSize          int           // max mutations per push request
 	PullBatchSize          int           // max mutations per pull request
-	MaxConsecutiveFailures int           // stop retrying after this many consecutive failures
-	BaseBackoff            time.Duration // base duration for exponential backoff
-	MaxBackoff             time.Duration // ceiling for backoff duration
+	MaxConsecutiveFailures int             // stop retrying after this many consecutive failures
+	BaseBackoff            time.Duration   // base duration for exponential backoff
+	MaxBackoff             time.Duration   // ceiling for backoff duration
+	SecretScanner          secrets.Scanner // optional override; defaults to secrets.NewBuiltinScanner()
 }
 
 // DefaultConfig returns sensible production defaults.
@@ -249,6 +268,7 @@ type Manager struct {
 	store     LocalStore
 	transport CloudTransport
 	cfg       Config
+	scanner   secrets.Scanner
 
 	mu        sync.RWMutex
 	status    Status
@@ -295,10 +315,15 @@ func New(localStore LocalStore, transport CloudTransport, cfg Config) *Manager {
 	if cfg.LeaseInterval <= 0 {
 		cfg.LeaseInterval = 60 * time.Second
 	}
+	scanner := cfg.SecretScanner
+	if scanner == nil {
+		scanner = secrets.NewBuiltinScanner()
+	}
 	return &Manager{
 		store:     localStore,
 		transport: transport,
 		cfg:       cfg,
+		scanner:   scanner,
 		status:    Status{Phase: PhaseIdle},
 		dirtyCh:   make(chan struct{}, 1),
 	}
@@ -552,8 +577,11 @@ func (m *Manager) cycle(ctx context.Context) {
 
 		blockedMessage := err.Error()
 		blockedReason := constants.ReasonNonEnrolledPendingMutations
+		var secretErr *secretPreflightError
 		var nonEnrolled *nonEnrolledPendingError
-		if !errors.As(err, &nonEnrolled) {
+		if errors.As(err, &secretErr) {
+			blockedReason = constants.ReasonSecretEgressBlocked
+		} else if !errors.As(err, &nonEnrolled) {
 			blockedReason = "prompt_provenance_blocked"
 		}
 		m.recordBlocked(blockedMessage, blockedReason)
@@ -684,6 +712,7 @@ func (m *Manager) push(ctx context.Context) error {
 	var failures []error
 	var afterSeq int64
 	seen := false
+	held := newSecretHoldTracker()
 	for {
 		if err := ctx.Err(); err != nil {
 			return errors.Join(append(failures, err)...)
@@ -707,7 +736,7 @@ func (m *Manager) push(ctx context.Context) error {
 			break
 		}
 		seen = true
-		failures = append(failures, m.pushPage(ctx, page)...)
+		failures = append(failures, m.pushPage(ctx, page, held)...)
 		if len(pending) < m.cfg.PushBatchSize || afterSeq >= highWater {
 			break
 		}
@@ -726,7 +755,106 @@ func (m *Manager) push(ctx context.Context) error {
 	return errors.Join(failures...)
 }
 
-func (m *Manager) pushPage(ctx context.Context, pending []store.SyncMutation) []error {
+type secretHoldTracker struct {
+	sessions map[string]bool
+	obs      map[string]bool
+	prompts  map[string]bool
+}
+
+func newSecretHoldTracker() *secretHoldTracker {
+	return &secretHoldTracker{
+		sessions: make(map[string]bool),
+		obs:      make(map[string]bool),
+		prompts:  make(map[string]bool),
+	}
+}
+
+func resolveAutosyncMutationKey(mut store.SyncMutation) string {
+	key := mut.EntityKey
+	if mut.Entity != store.SyncEntitySession {
+		key = strings.TrimSpace(key)
+	}
+	if key != "" {
+		return key
+	}
+	var fields struct {
+		ID     string `json:"id"`
+		SyncID string `json:"sync_id"`
+	}
+	if err := chunkcodec.DecodeSyncMutationPayload(mut.Payload, &fields); err != nil {
+		return ""
+	}
+	if mut.Entity == store.SyncEntitySession {
+		return fields.ID
+	}
+	return strings.TrimSpace(fields.SyncID)
+}
+
+func (h *secretHoldTracker) markEntity(entity, entityKey string) bool {
+	switch entity {
+	case store.SyncEntitySession:
+		if entityKey != "" && !h.sessions[entityKey] {
+			h.sessions[entityKey] = true
+			return true
+		}
+	case store.SyncEntityObservation:
+		key := strings.TrimSpace(entityKey)
+		if key != "" && !h.obs[key] {
+			h.obs[key] = true
+			return true
+		}
+	case store.SyncEntityPrompt:
+		key := strings.TrimSpace(entityKey)
+		if key != "" && !h.prompts[key] {
+			h.prompts[key] = true
+			return true
+		}
+	}
+	return false
+}
+
+func (h *secretHoldTracker) isDependent(mut store.SyncMutation) bool {
+	key := resolveAutosyncMutationKey(mut)
+	switch mut.Entity {
+	case store.SyncEntitySession:
+		if key != "" && h.sessions[key] {
+			return true
+		}
+	case store.SyncEntityObservation:
+		if key != "" && h.obs[key] {
+			return true
+		}
+	case store.SyncEntityPrompt:
+		if key != "" && h.prompts[key] {
+			return true
+		}
+	}
+	if mut.Op == store.SyncOpDelete {
+		return false
+	}
+	var fields struct {
+		SessionID string `json:"session_id"`
+		SourceID  string `json:"source_id"`
+		TargetID  string `json:"target_id"`
+	}
+	if err := chunkcodec.DecodeSyncMutationPayload(mut.Payload, &fields); err != nil {
+		return false
+	}
+	if fields.SessionID != "" && h.sessions[fields.SessionID] {
+		return true
+	}
+	if mut.Entity == store.SyncEntityRelation {
+		sourceID := strings.TrimSpace(fields.SourceID)
+		targetID := strings.TrimSpace(fields.TargetID)
+		return (sourceID != "" && h.obs[sourceID]) || (targetID != "" && h.obs[targetID])
+	}
+	return false
+}
+
+func (m *Manager) pushPage(ctx context.Context, pending []store.SyncMutation, held *secretHoldTracker) []error {
+	if held == nil {
+		held = newSecretHoldTracker()
+	}
 	// Group by project (preserve order). Empty or padded project values are invalid
 	// for cloud transport: never send them, but continue with healthy project groups.
 	groups := make(map[string][]store.SyncMutation)
@@ -744,6 +872,59 @@ func (m *Manager) pushPage(ctx context.Context, pending []store.SyncMutation) []
 		groups[project] = append(groups[project], mut)
 	}
 
+	dirtySeqs := make(map[int64]bool)
+
+	// Pass 1: fail-closed scan of every mutation across ALL project groups before pushing any group.
+	for _, project := range order {
+		if err := ctx.Err(); err != nil {
+			failures = append(failures, err)
+			return failures
+		}
+		for _, mut := range groups[project] {
+			findings, err := secrets.ScanJSON(ctx, m.scanner, []byte(mut.Payload))
+			if err != nil {
+				// Fail closed: never push an unverified batch.
+				failures = append(failures, fmt.Errorf("secret scan seq %d: %w", mut.Seq, err))
+				return failures
+			}
+			if len(findings) > 0 {
+				dirtySeqs[mut.Seq] = true
+				held.markEntity(mut.Entity, resolveAutosyncMutationKey(mut))
+				failures = append(failures, &secretPreflightError{
+					entity:    mut.Entity,
+					entityKey: mut.EntityKey,
+					detectors: secrets.DetectorNames(findings),
+				})
+			}
+		}
+	}
+
+	// Fixed-point cascade across ALL project groups so a dirty shared session in a
+	// later group holds clean dependents in an earlier group before any push occurs.
+	changed := true
+	for changed {
+		changed = false
+		for _, project := range order {
+			for _, mut := range groups[project] {
+				if dirtySeqs[mut.Seq] {
+					continue
+				}
+				if held.isDependent(mut) {
+					dirtySeqs[mut.Seq] = true
+					if held.markEntity(mut.Entity, resolveAutosyncMutationKey(mut)) {
+						changed = true
+					}
+					failures = append(failures, &secretPreflightError{
+						entity:    mut.Entity,
+						entityKey: mut.EntityKey,
+						detectors: []string{"dependent_of_held_secret"},
+					})
+				}
+			}
+		}
+	}
+
+	// Pass 2: build clean outbound batches and push per project group.
 	for _, project := range order {
 		if err := ctx.Err(); err != nil {
 			failures = append(failures, err)
@@ -753,6 +934,9 @@ func (m *Manager) pushPage(ctx context.Context, pending []store.SyncMutation) []
 		entries := make([]MutationEntry, 0, len(batch))
 		seqs := make([]int64, 0, len(batch))
 		for _, mut := range batch {
+			if dirtySeqs[mut.Seq] {
+				continue
+			}
 			if mut.Entity == store.SyncEntityPrompt {
 				var identity struct {
 					SyncID  string `json:"sync_id"`

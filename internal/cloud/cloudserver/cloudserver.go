@@ -19,6 +19,7 @@ import (
 	"github.com/Gentleman-Programming/engram/v3/internal/cloud/constants"
 	"github.com/Gentleman-Programming/engram/v3/internal/cloud/dashboard"
 	engramproject "github.com/Gentleman-Programming/engram/v3/internal/project"
+	"github.com/Gentleman-Programming/engram/v3/internal/secrets"
 	"github.com/Gentleman-Programming/engram/v3/internal/store"
 	engramsync "github.com/Gentleman-Programming/engram/v3/internal/sync"
 )
@@ -84,6 +85,8 @@ type CloudServer struct {
 	port                int
 	host                string
 	maxPushBodyBytes    int64
+	secretScanner       secrets.Scanner
+	secretScanDisabled  bool
 	mux                 *http.ServeMux
 	syncStatus          dashboard.SyncStatusProvider
 	// version is the optional running build identifier surfaced in the
@@ -184,6 +187,20 @@ func WithMaxPushBodyBytes(limit int64) Option {
 	}
 }
 
+// WithSecretScanner configures the server-side ingress secret scanner.
+// Passing nil explicitly disables server-side secret scanning.
+func WithSecretScanner(scanner secrets.Scanner) Option {
+	return func(s *CloudServer) {
+		if scanner == nil {
+			s.secretScanDisabled = true
+			s.secretScanner = nil
+			return
+		}
+		s.secretScanDisabled = false
+		s.secretScanner = scanner
+	}
+}
+
 // WithVersion sets the build identifier (e.g. ldflags-injected semver) that
 // the dashboard chrome surfaces in the Layout footer and the LoginPage so
 // operators can confirm the running build from the browser alone. The stored
@@ -218,6 +235,7 @@ func New(store ChunkStore, authSvc Authenticator, port int, opts ...Option) *Clo
 		port:             port,
 		host:             defaultHost,
 		maxPushBodyBytes: defaultMaxPushBodyBytes,
+		secretScanner:    secrets.NewBuiltinScanner(),
 		syncStatus: staticStatusProvider{status: dashboard.SyncStatus{
 			Phase:         "degraded",
 			ReasonCode:    constants.ReasonTransportFailed,
@@ -816,6 +834,27 @@ func (s *CloudServer) handlePushChunk(w http.ResponseWriter, r *http.Request) {
 		writeActionableError(w, http.StatusBadRequest, constants.UpgradeErrorClassRepairable, constants.UpgradeErrorCodePayloadInvalid, fmt.Sprintf("invalid push payload: %v", err))
 		return
 	}
+	if !s.secretScanDisabled {
+		rawFindings, scanErr := secrets.ScanJSON(r.Context(), s.secretScanner, req.Data)
+		if scanErr != nil {
+			writeActionableError(w, http.StatusServiceUnavailable, constants.UpgradeErrorClassBlocked, "secret_scanner_unavailable", "secret scanner unavailable")
+			return
+		}
+		findings, scanErr := secrets.ScanJSON(r.Context(), s.secretScanner, normalizedData)
+		if scanErr != nil {
+			writeActionableError(w, http.StatusServiceUnavailable, constants.UpgradeErrorClassBlocked, "secret_scanner_unavailable", "secret scanner unavailable")
+			return
+		}
+		allFindings := append(rawFindings, findings...)
+		if len(allFindings) > 0 {
+			contributor := strings.TrimSpace(req.CreatedBy)
+			if contributor == "" {
+				contributor = "unknown"
+			}
+			s.writeSecretRejection(w, r, contributor, project, cloudstore.AuditActionChunkPush, 1, secrets.DetectorNames(allFindings))
+			return
+		}
+	}
 	knownSessionIDs, err := s.store.KnownSessionIDs(r.Context(), project)
 	if err != nil {
 		writeActionableError(w, http.StatusInternalServerError, constants.UpgradeErrorClassBlocked, constants.UpgradeErrorCodeInternal, fmt.Sprintf("validate push payload: %v", err))
@@ -848,6 +887,33 @@ func (s *CloudServer) handlePushChunk(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	jsonResponse(w, http.StatusOK, map[string]any{"status": "ok", "chunk_id": computedChunkID})
+}
+
+func (s *CloudServer) writeSecretRejection(w http.ResponseWriter, r *http.Request, contributor, proj, action string, entryCount int, detectors []string) {
+	if auditor, ok := s.store.(interface {
+		InsertAuditEntry(ctx context.Context, entry cloudstore.AuditEntry) error
+	}); ok {
+		if aerr := auditor.InsertAuditEntry(r.Context(), cloudstore.AuditEntry{
+			Contributor: contributor,
+			Project:     proj,
+			Action:      action,
+			Outcome:     cloudstore.AuditOutcomeRejectedSecretDetected,
+			EntryCount:  entryCount,
+			ReasonCode:  "secret_detected",
+			Metadata:    map[string]any{"detectors": detectors},
+		}); aerr != nil {
+			log.Printf("cloudserver: audit insert failed (secret rejected): %v", aerr)
+		}
+	}
+	jsonResponse(w, http.StatusUnprocessableEntity, map[string]any{
+		"error_class":    constants.UpgradeErrorClassRepairable,
+		"error_code":     "secret_detected",
+		"error":          fmt.Sprintf("push rejected: secret detected (detectors: %s)", strings.Join(detectors, ", ")),
+		"detectors":      detectors,
+		"project":        proj,
+		"project_source": engramproject.SourceRequestBody,
+		"project_path":   "",
+	})
 }
 
 type chunkPushRequest struct {

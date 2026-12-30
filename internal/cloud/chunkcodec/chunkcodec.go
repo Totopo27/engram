@@ -466,6 +466,18 @@ func normalizeMutationPayload(entity, op, payload, project string) (normalizedPa
 				return "", "", fmt.Errorf("observation payload scope is required for upsert")
 			}
 		}
+		if op == store.SyncOpDelete {
+			body.Type = ""
+			body.Title = ""
+			body.Content = ""
+			body.ToolName = nil
+			body.Scope = ""
+			body.TopicKey = nil
+			body.RevisionCount = 0
+			body.DuplicateCount = 0
+			body.LastSeenAt = nil
+			body.ReviewAfter = nil
+		}
 		projectValue := project
 		body.Project = &projectValue
 		encoded, err := json.Marshal(body)
@@ -490,6 +502,9 @@ func normalizeMutationPayload(entity, op, payload, project string) (normalizedPa
 			if body.Content == "" {
 				return "", "", fmt.Errorf("prompt payload content is required for upsert")
 			}
+		}
+		if op == store.SyncOpDelete {
+			body.Content = ""
 		}
 		projectValue := project
 		body.Project = &projectValue

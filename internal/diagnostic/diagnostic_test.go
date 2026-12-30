@@ -104,12 +104,54 @@ func TestSQLiteLockContentionBranches(t *testing.T) {
 
 func TestRegistryLookupAndOrdering(t *testing.T) {
 	codes := RegisteredCodes()
-	want := []string{CheckAmbiguousActiveRuntimeSessions, CheckInvalidSessionIdentity, CheckManualSessionNameProjectMismatch, CheckOrphanedObservationSession, CheckOrphanedPendingRelations, CheckSessionProjectDirectoryMismatch, CheckSQLiteLockContention, CheckSyncMutationRequiredFields, CheckSyncTargetClosedSpace, CheckUnownedSessionProject}
+	want := []string{CheckAmbiguousActiveRuntimeSessions, CheckInvalidSessionIdentity, CheckManualSessionNameProjectMismatch, CheckOrphanedObservationSession, CheckOrphanedPendingRelations, CheckSecretEgressBlocked, CheckSessionProjectDirectoryMismatch, CheckSQLiteLockContention, CheckSyncMutationRequiredFields, CheckSyncTargetClosedSpace, CheckUnownedSessionProject}
 	if strings.Join(codes, ",") != strings.Join(want, ",") {
 		t.Fatalf("RegisteredCodes = %v, want %v", codes, want)
 	}
 	if _, err := DefaultRegistry().Lookup("not_real"); err == nil {
 		t.Fatal("expected invalid check error")
+	}
+}
+
+func TestSecretEgressBlockedCheck(t *testing.T) {
+	s := newDiagnosticTestStore(t)
+	runner := NewRunner()
+
+	clean, err := runner.RunOne(context.Background(), Scope{Store: s}, CheckSecretEgressBlocked)
+	if err != nil {
+		t.Fatalf("RunOne clean: %v", err)
+	}
+	if clean.Status != StatusOK || len(clean.Checks[0].Findings) != 0 {
+		t.Fatalf("expected ok clean report, got %+v", clean)
+	}
+
+	if err := s.MarkSyncBlocked("cloud:alpha", constants.ReasonSecretEgressBlocked, "secret egress blocked for observation/o1 (detectors: aws_access_key)"); err != nil {
+		t.Fatalf("MarkSyncBlocked alpha: %v", err)
+	}
+	if err := s.MarkSyncBlocked("cloud:beta", constants.ReasonSecretEgressBlocked, "secret egress blocked for observation/o2 (detectors: github_token)"); err != nil {
+		t.Fatalf("MarkSyncBlocked beta: %v", err)
+	}
+
+	all, err := runner.RunOne(context.Background(), Scope{Store: s}, CheckSecretEgressBlocked)
+	if err != nil {
+		t.Fatalf("RunOne all: %v", err)
+	}
+	if all.Status != StatusBlocked || len(all.Checks[0].Findings) != 2 {
+		t.Fatalf("expected 2 blocked findings, got %+v", all)
+	}
+	if !strings.Contains(all.Checks[0].Findings[0].SafeNextStep, "engram scrub") {
+		t.Fatalf("expected engram scrub guidance, got %q", all.Checks[0].Findings[0].SafeNextStep)
+	}
+
+	filtered, err := runner.RunOne(context.Background(), Scope{Store: s, Project: "alpha"}, CheckSecretEgressBlocked)
+	if err != nil {
+		t.Fatalf("RunOne alpha: %v", err)
+	}
+	if filtered.Status != StatusBlocked || len(filtered.Checks[0].Findings) != 1 {
+		t.Fatalf("expected 1 alpha finding, got %+v", filtered)
+	}
+	if !strings.Contains(string(filtered.Checks[0].Findings[0].Evidence), "cloud:alpha") {
+		t.Fatalf("expected cloud:alpha evidence, got %s", filtered.Checks[0].Findings[0].Evidence)
 	}
 }
 

@@ -10,9 +10,13 @@ import (
 
 // ─── Outcome and Action Constants ─────────────────────────────────────────────
 
-// AuditOutcomeRejectedProjectPaused is the single outcome constant for v1.
-// Used as the `outcome` column value when a push is rejected because the project sync is paused.
+// AuditOutcomeRejectedProjectPaused is the outcome constant when a push is
+// rejected because the project sync is paused.
 const AuditOutcomeRejectedProjectPaused = "rejected_project_paused"
+
+// AuditOutcomeRejectedSecretDetected is the outcome constant when a push is
+// rejected by the fail-closed server-side secret scanner.
+const AuditOutcomeRejectedSecretDetected = "rejected_secret_detected"
 
 // AuditActionMutationPush discriminates mutation push rejections.
 const AuditActionMutationPush = "mutation_push"

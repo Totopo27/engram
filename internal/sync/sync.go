@@ -36,6 +36,7 @@ import (
 	"time"
 
 	"github.com/Gentleman-Programming/engram/v3/internal/cloud/chunkcodec"
+	"github.com/Gentleman-Programming/engram/v3/internal/secrets"
 	"github.com/Gentleman-Programming/engram/v3/internal/store"
 )
 
@@ -163,13 +164,18 @@ func DecodeHistoricalChunk(raw []byte) (ChunkData, error) {
 
 // SyncResult is returned after a sync operation.
 type SyncResult struct {
-	ChunkID              string `json:"chunk_id,omitempty"`
-	ChunksExported       int    `json:"chunks_exported,omitempty"`
-	SessionsExported     int    `json:"sessions_exported"`
-	ObservationsExported int    `json:"observations_exported"`
-	PromptsExported      int    `json:"prompts_exported"`
-	MutationsExported    int    `json:"mutations_exported"`
-	IsEmpty              bool   `json:"is_empty"` // true if nothing new to sync
+	ChunkID              string   `json:"chunk_id,omitempty"`
+	ChunksExported       int      `json:"chunks_exported,omitempty"`
+	SessionsExported     int      `json:"sessions_exported"`
+	ObservationsExported int      `json:"observations_exported"`
+	PromptsExported      int      `json:"prompts_exported"`
+	MutationsExported    int      `json:"mutations_exported"`
+	IsEmpty              bool     `json:"is_empty"` // true if nothing new to sync
+	HeldSessions         int      `json:"held_sessions,omitempty"`
+	HeldObservations     int      `json:"held_observations,omitempty"`
+	HeldPrompts          int      `json:"held_prompts,omitempty"`
+	HeldMutations        int      `json:"held_mutations,omitempty"`
+	HeldDetectors        []string `json:"held_detectors,omitempty"`
 }
 
 // ImportResult is returned after importing chunks.
@@ -207,11 +213,13 @@ type Syncer struct {
 	transport Transport // Pluggable I/O backend (filesystem, remote, etc.)
 	cloudMode bool
 	project   string
+	scanner   secrets.Scanner
 }
 
 type UpgradeBootstrapOptions struct {
-	Project   string
-	CreatedBy string
+	Project       string
+	CreatedBy     string
+	SecretScanner secrets.Scanner
 }
 
 type UpgradeBootstrapResult struct {
@@ -279,7 +287,15 @@ func New(s *store.Store, syncDir string) *Syncer {
 		store:     s,
 		syncDir:   syncDir,
 		transport: NewFileTransport(syncDir),
+		scanner:   secrets.NewBuiltinScanner(),
 	}
+}
+
+// WithSecretScanner overrides the outbound secret scanner.
+// Passing nil forces fail-closed errors on export instead of bypassing scanning.
+func (sy *Syncer) WithSecretScanner(scanner secrets.Scanner) *Syncer {
+	sy.scanner = scanner
+	return sy
 }
 
 // NewLocal is an alias for New — creates a Syncer backed by the local filesystem.
@@ -303,6 +319,7 @@ func NewWithTransport(s *store.Store, transport Transport) *Syncer {
 	return &Syncer{
 		store:     s,
 		transport: transport,
+		scanner:   secrets.NewBuiltinScanner(),
 	}
 }
 
@@ -315,6 +332,7 @@ func NewCloudWithTransport(s *store.Store, transport Transport, project string) 
 		transport: transport,
 		cloudMode: true,
 		project:   strings.TrimSpace(project),
+		scanner:   secrets.NewBuiltinScanner(),
 	}
 }
 
@@ -353,6 +371,9 @@ func BootstrapProject(s *store.Store, transport Transport, opts UpgradeBootstrap
 	}
 
 	sy := NewCloudWithTransport(s, transport, project)
+	if opts.SecretScanner != nil {
+		sy.WithSecretScanner(opts.SecretScanner)
+	}
 	enrolled, err := s.IsProjectEnrolled(project)
 	if err != nil {
 		return nil, fmt.Errorf("bootstrap enrollment verify: %w", err)
@@ -603,9 +624,20 @@ func (sy *Syncer) ExportWithOptions(createdBy string, project string, opts GitEx
 		return nil, fmt.Errorf("filter relation endpoints: %w", err)
 	}
 
+	// Fail-closed outbound secret gate before serialization or transport writes.
+	held, _, err := filterChunkForSecrets(context.Background(), sy.scanner, chunk, nil)
+	if err != nil {
+		return nil, err
+	}
+
 	// Nothing new to export
 	if len(chunk.Sessions) == 0 && len(chunk.Observations) == 0 && len(chunk.Prompts) == 0 && len(chunk.Mutations) == 0 {
-		return &SyncResult{IsEmpty: true}, nil
+		if held.total() > 0 {
+			return nil, held.toError()
+		}
+		res := &SyncResult{IsEmpty: true}
+		held.applyToResult(res)
+		return res, nil
 	}
 
 	// Serialize and compress the chunk
@@ -633,7 +665,9 @@ func (sy *Syncer) ExportWithOptions(createdBy string, project string, opts GitEx
 				return nil, fmt.Errorf("reconcile synced chunk %s: %w", chunkID, err)
 			}
 		}
-		return &SyncResult{IsEmpty: true}, nil
+		res := &SyncResult{IsEmpty: true}
+		held.applyToResult(res)
+		return res, nil
 	}
 
 	// Build manifest entry
@@ -674,13 +708,15 @@ func (sy *Syncer) ExportWithOptions(createdBy string, project string, opts GitEx
 		return nil, fmt.Errorf("record synced chunk: %w", err)
 	}
 
-	return &SyncResult{
+	res := &SyncResult{
 		ChunkID:              chunkID,
 		SessionsExported:     len(chunk.Sessions),
 		ObservationsExported: len(chunk.Observations),
 		PromptsExported:      len(chunk.Prompts),
 		MutationsExported:    len(chunk.Mutations),
-	}, nil
+	}
+	held.applyToResult(res)
+	return res, nil
 }
 
 // cloudExportMaxChunkBytes bounds the serialized size of a single cloud export
@@ -700,13 +736,25 @@ type cloudExportPart struct {
 // part is durably written. An interrupted export therefore resumes from the
 // first unacknowledged mutation instead of replaying the whole ledger (#833).
 func (sy *Syncer) exportCloudMutationChunks(manifest *Manifest, knownChunks map[string]bool, locallySyncedChunks map[string]bool, chunkTargetKey, createdBy, project string, chunk *ChunkData, mutationSeqs []int64) (*SyncResult, error) {
+	// Fail-closed outbound secret gate before acking or writing any cloud chunk.
+	held, keptSeqs, err := filterChunkForSecrets(context.Background(), sy.scanner, chunk, mutationSeqs)
+	if err != nil {
+		return nil, err
+	}
+	mutationSeqs = keptSeqs
+
 	if len(chunk.Sessions) == 0 && len(chunk.Observations) == 0 && len(chunk.Prompts) == 0 && len(chunk.Mutations) == 0 {
+		if held.total() > 0 {
+			return nil, held.toError()
+		}
 		if len(mutationSeqs) > 0 {
 			if err := storeAckMutationSeq(sy.store, store.DefaultSyncTargetKey, mutationSeqs); err != nil {
 				return nil, fmt.Errorf("ack synced mutations: %w", err)
 			}
 		}
-		return &SyncResult{IsEmpty: true}, nil
+		res := &SyncResult{IsEmpty: true}
+		held.applyToResult(res)
+		return res, nil
 	}
 
 	projectName := strings.TrimSpace(project)
@@ -778,9 +826,12 @@ func (sy *Syncer) exportCloudMutationChunks(manifest *Manifest, knownChunks map[
 		result.MutationsExported += len(part.chunk.Mutations)
 	}
 	result.SessionsExported = len(exportedSessions)
+	held.applyToResult(result)
 
 	if result.ChunksExported == 0 {
-		return &SyncResult{IsEmpty: true}, nil
+		res := &SyncResult{IsEmpty: true}
+		held.applyToResult(res)
+		return res, nil
 	}
 	return result, nil
 }

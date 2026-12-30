@@ -37,7 +37,7 @@ func TestSQLiteTempCommandScope(t *testing.T) {
 		{"cloud unenroll", []string{"cloud", "unenroll"}, true},
 		{"cloud attest", []string{"cloud", "attest-prompt-source"}, true},
 	}
-	for _, command := range []string{"tui", "search", "save", "delete", "timeline", "conflicts", "context", "stats", "export", "import", "sync", "obsidian-export", "projects"} {
+	for _, command := range []string{"tui", "search", "save", "delete", "timeline", "conflicts", "scrub", "context", "stats", "export", "import", "sync", "obsidian-export", "projects"} {
 		cases = append(cases, commandCase{command, []string{command}, true})
 	}
 	for _, args := range [][]string{nil, {}, {""}, {"cloud", "UPGRADE", "doctor"}, {"cloud", "upgrade"}} {

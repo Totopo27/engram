@@ -789,6 +789,12 @@ func TestHandlerWithStatusRendersDeterministicReasonParity(t *testing.T) {
 			reasonMessage: "dial tcp 127.0.0.1:443: connect: connection refused",
 			expectedLabel: "Transport failure",
 		},
+		{
+			name:          "secret egress blocked reason",
+			reasonCode:    "secret_egress_blocked",
+			reasonMessage: "held 1 dirty mutation; run 'engram scrub' to inspect",
+			expectedLabel: "Blocked — secret detected before sync",
+		},
 	}
 
 	for _, tt := range tests {
