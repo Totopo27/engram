@@ -50,7 +50,12 @@ func handleSessionFinalize(s *store.Store, cfg MCPConfig, activity *SessionActiv
 			if errors.Is(err, sql.ErrNoRows) {
 				return errorWithMeta("unknown_session", "session_id must identify an existing exact session", nil), nil
 			}
-			return errorWithMeta("session_finalize_failed", err.Error(), nil), nil
+			if infraCode, retryable, safeMsg := classifyStoreError(err); isInfraErrorCode(infraCode) {
+				response := errorWithMeta(infraCode, safeMsg, nil)
+				addErrorMetadata(response, map[string]any{"retryable": retryable, "session_id": sessionID})
+				return response, nil
+			}
+			return errorWithMeta("session_finalize_failed", sanitizeErrorMessage(err.Error()), nil), nil
 		}
 		choice, _ := args["project"].(string)
 		_, explicit := args["project"]
@@ -78,8 +83,14 @@ func handleSessionFinalize(s *store.Store, cfg MCPConfig, activity *SessionActiv
 				code = "session_project_mismatch"
 			case errors.Is(err, store.ErrObservationContentRequired):
 				code = "invalid_arguments"
+			default:
+				if infraCode, retryable, safeMsg := classifyStoreError(err); isInfraErrorCode(infraCode) {
+					response := errorWithMeta(infraCode, safeMsg, nil)
+					addErrorMetadata(response, map[string]any{"retryable": retryable, "session_id": sessionID})
+					return response, nil
+				}
 			}
-			response := errorWithMeta(code, err.Error(), nil)
+			response := errorWithMeta(code, sanitizeErrorMessage(err.Error()), nil)
 			addErrorMetadata(response, map[string]any{"session_id": sessionID})
 			return response, nil
 		}

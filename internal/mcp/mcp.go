@@ -1295,7 +1295,7 @@ func handleListProjects(s *store.Store) server.ToolHandlerFunc {
 		org = strings.TrimSpace(org)
 		projects, err := s.ListProjectsWithStats(org)
 		if err != nil {
-			return mcp.NewToolResultError(fmt.Sprintf("List projects failed: %v", err)), nil
+			return toolStoreError("List projects failed", err), nil
 		}
 		if projects == nil {
 			projects = []store.ProjectStats{}
@@ -1356,7 +1356,7 @@ func handleCurrentProject(s *store.Store, cfg MCPConfig) server.ToolHandlerFunc 
 		}
 		if res.Error != nil {
 			// REQ-313: not an error response — just surface the info.
-			envelope["error_hint"] = res.Error.Error()
+			envelope["error_hint"] = sanitizeErrorMessage(res.Error.Error())
 		}
 		out, _ := jsonMarshal(envelope)
 		return mcp.NewToolResultText(string(out)), nil
@@ -1425,7 +1425,10 @@ func handleSearch(s *store.Store, cfg MCPConfig, activity *SessionActivity) serv
 			MatchMode: matchMode,
 		})
 		if err != nil {
-			return mcp.NewToolResultError(fmt.Sprintf("Search error: %s. Try simpler keywords.", err)), nil
+			if infraCode, _, _ := classifyStoreError(err); isInfraErrorCode(infraCode) {
+				return toolStoreError("Search error", err), nil
+			}
+			return mcp.NewToolResultError(fmt.Sprintf("Search error: %s. Try simpler keywords.", sanitizeErrorMessage(err.Error()))), nil
 		}
 
 		if len(results) == 0 {
@@ -1572,12 +1575,12 @@ func handlePin(s *store.Store, pinned bool) server.ToolHandlerFunc {
 			err = s.UnpinObservation(id)
 		}
 		if err != nil {
-			return mcp.NewToolResultError("Failed to update pin state: " + err.Error()), nil
+			return toolStoreError("Failed to update pin state", err), nil
 		}
 
 		obs, err := s.GetObservation(id)
 		if err != nil {
-			return mcp.NewToolResultError("Updated pin state but failed to reload observation: " + err.Error()), nil
+			return toolStoreError("Updated pin state but failed to reload observation", err), nil
 		}
 		state := "unpinned"
 		if pinned {
@@ -1679,7 +1682,7 @@ func handleSaveWithSessionGuidance(s *store.Store, cfg MCPConfig, activity *Sess
 						return mcp.NewToolResultError(guidance), nil
 					}
 				}
-				return mcp.NewToolResultError("Failed to save: " + err.Error()), nil
+				return toolStoreError("Failed to save", err), nil
 			}
 		}
 		suggestedTopicKey := suggestTopicKey(typ, title, content)
@@ -1753,7 +1756,7 @@ func handleSaveWithSessionGuidance(s *store.Store, cfg MCPConfig, activity *Sess
 			timing.saved = err == nil
 		}
 		if err != nil {
-			return mcp.NewToolResultError("Failed to save: " + err.Error()), nil
+			return toolStoreError("Failed to save", err), nil
 		}
 		if saved.PromptError != nil {
 			fmt.Fprintf(os.Stderr, "engram: auto prompt capture error (non-fatal): %v\n", saved.PromptError)
@@ -1914,7 +1917,7 @@ func handleUpdate(s *store.Store, _ MCPConfig) server.ToolHandlerFunc {
 			return mcp.NewToolResultError("provide at least one field to update"), nil
 		}
 		if err != nil {
-			return mcp.NewToolResultError("Failed to update memory: " + err.Error()), nil
+			return toolStoreError("Failed to update memory", err), nil
 		}
 
 		msg := fmt.Sprintf("Memory updated: #%d %q (%s, scope=%s)", obs.ID, obs.Title, obs.Type, obs.Scope)
@@ -1949,14 +1952,14 @@ func handleReview(s *store.Store, cfg MCPConfig, activities ...*SessionActivity)
 							upe.AvailableProjects,
 						), nil
 					}
-					return mcp.NewToolResultError(fmt.Sprintf("Project resolution failed: %s", err)), nil
+					return toolStoreError("Project resolution failed", err), nil
 				}
 				projectFilter = detRes.Project
 			}
 
 			observations, err := s.ObservationsNeedingReview(projectFilter, limit)
 			if err != nil {
-				return mcp.NewToolResultError("Review list error: " + err.Error()), nil
+				return toolStoreError("Review list error", err), nil
 			}
 
 			structured := make([]map[string]any, 0, len(observations))
@@ -2022,11 +2025,11 @@ func handleReview(s *store.Store, cfg MCPConfig, activities ...*SessionActivity)
 				if detRes.Project != "" && errors.Is(err, store.ErrObservationNotFound) {
 					return mcp.NewToolResultError("Failed to mark reviewed: observation not found in resolved project"), nil
 				}
-				return mcp.NewToolResultError("Failed to mark reviewed: " + err.Error()), nil
+				return toolStoreError("Failed to mark reviewed", err), nil
 			}
 			obs, err := s.GetObservation(id)
 			if err != nil {
-				return mcp.NewToolResultError("Marked reviewed but failed to reload observation: " + err.Error()), nil
+				return toolStoreError("Marked reviewed but failed to reload observation", err), nil
 			}
 			extra := map[string]any{"id": obs.ID, "sync_id": obs.SyncID, "state": obs.State()}
 			if obs.ReviewAfter != nil {
@@ -2057,7 +2060,7 @@ func handleDelete(s *store.Store) server.ToolHandlerFunc {
 
 		hardDelete := boolArg(req, "hard_delete", false)
 		if err := s.DeleteObservationForProject(id, expected, hardDelete); err != nil {
-			return mcp.NewToolResultError("Failed to delete memory: " + err.Error()), nil
+			return toolStoreError("Failed to delete memory", err), nil
 		}
 
 		mode := "soft-deleted"
@@ -2073,7 +2076,7 @@ func handleSavePrompt(s *store.Store, cfg MCPConfig, activity *SessionActivity) 
 		content, _ := req.GetArguments()["content"].(string)
 		workspaceDir, workspaceErr := promptWorkspaceDirectory(req.GetArguments())
 		if workspaceErr != nil {
-			return mcp.NewToolResultError("Invalid workspace directory: " + workspaceErr.Error()), nil
+			return mcp.NewToolResultError(sanitizeErrorMessage("Invalid workspace directory: " + workspaceErr.Error())), nil
 		}
 		sessionID, _ := req.GetArguments()["session_id"].(string)
 		projectChoice, _ := req.GetArguments()["project"].(string)
@@ -2120,7 +2123,7 @@ func handleSavePrompt(s *store.Store, cfg MCPConfig, activity *SessionActivity) 
 		if sessionID == "" {
 			sessionID, err = resolveFallbackSessionIDAtDirectory(s, project, workspaceDir, provenance)
 			if err != nil {
-				return mcp.NewToolResultError("Failed to save prompt: " + err.Error()), nil
+				return toolStoreError("Failed to save prompt", err), nil
 			}
 		}
 
@@ -2139,7 +2142,7 @@ func handleSavePrompt(s *store.Store, cfg MCPConfig, activity *SessionActivity) 
 			Project:           project,
 		})
 		if err != nil {
-			return mcp.NewToolResultError("Failed to save prompt: " + err.Error()), nil
+			return toolStoreError("Failed to save prompt", err), nil
 		}
 
 		if activity != nil {
@@ -2290,7 +2293,7 @@ func handleContext(s *store.Store, cfg MCPConfig, activity *SessionActivity) ser
 		// the suffix alone meets or exceeds the budget.
 		stats, totalProjects, err := loadContextStats(s, contextProject)
 		if err != nil {
-			return mcp.NewToolResultError("Failed to get context stats: " + err.Error()), nil
+			return toolStoreError("Failed to get context stats", err), nil
 		}
 		suffix := fmt.Sprintf("\n---\nMemory stats: %d sessions, %d observations across projects: %s",
 			stats.TotalSessions, stats.TotalObservations, formatContextProjects(stats.Projects, totalProjects))
@@ -2307,7 +2310,7 @@ func handleContext(s *store.Store, cfg MCPConfig, activity *SessionActivity) ser
 			OlderHistory: olderHistory,
 		})
 		if err != nil {
-			return mcp.NewToolResultError("Failed to get context: " + err.Error()), nil
+			return toolStoreError("Failed to get context", err), nil
 		}
 
 		if contextResult == "" {
@@ -2343,7 +2346,7 @@ func handleStats(s *store.Store, cfg MCPConfig, activities ...*SessionActivity) 
 
 		stats, err := loadMCPStats(s)
 		if err != nil {
-			return mcp.NewToolResultError("Failed to get stats: " + err.Error()), nil
+			return toolStoreError("Failed to get stats", err), nil
 		}
 
 		var projects string
@@ -2389,6 +2392,13 @@ func handleDoctor(s *store.Store, cfg MCPConfig, activities ...*SessionActivity)
 		}
 		if err != nil {
 			report = diagnostic.ErrorReport(project, err)
+			safe := sanitizeErrorMessage(err.Error())
+			for i := range report.Checks {
+				report.Checks[i].Message = safe
+				if raw, e := jsonMarshal(map[string]any{"error": safe}); e == nil {
+					report.Checks[i].Evidence = raw
+				}
+			}
 		}
 		out, marshalErr := jsonMarshal(report)
 		if marshalErr != nil {
@@ -2426,7 +2436,7 @@ func handleTimeline(s *store.Store, cfg MCPConfig, activities ...*SessionActivit
 		}
 		result, err := s.TimelineForProject(observationID, &detRes.Project, before, after)
 		if err != nil {
-			return mcp.NewToolResultError(fmt.Sprintf("Timeline error: %s", err)), nil
+			return toolStoreError("Timeline error", err), nil
 		}
 
 		var b strings.Builder
@@ -2481,7 +2491,10 @@ func handleGetObservation(s *store.Store, cfg MCPConfig, activities ...*SessionA
 
 		obs, err := s.GetObservation(id)
 		if err != nil {
-			return mcp.NewToolResultError(fmt.Sprintf("Observation #%d not found", id)), nil
+			if isNotFoundStoreError(err) {
+				return mcp.NewToolResultError(fmt.Sprintf("Observation #%d not found", id)), nil
+			}
+			return toolStoreError("Failed to get observation", err), nil
 		}
 
 		// Resolve project context from an optional per-call override, then the
@@ -2528,7 +2541,7 @@ func handleGetObservation(s *store.Store, cfg MCPConfig, activities ...*SessionA
 			}
 			page, err := agentops.ReadHistory(s, id, cursor)
 			if err != nil {
-				return mcp.NewToolResultError(fmt.Sprintf("Failed to read observation history: %v", err)), nil
+				return toolStoreError("Failed to read observation history", err), nil
 			}
 			versions := page.History
 			extra["version_count"] = page.VersionCount
@@ -2597,7 +2610,7 @@ func handleSessionSummary(s *store.Store, cfg MCPConfig, activity *SessionActivi
 			var err error
 			sessionID, err = resolveFallbackSessionID(s, project, captureProjectEvidence(s, detRes, sessionID, projectChoice, cfg.DefaultProject))
 			if err != nil {
-				return mcp.NewToolResultError("Failed to save session summary: " + err.Error()), nil
+				return toolStoreError("Failed to save session summary", err), nil
 			}
 		}
 
@@ -2626,7 +2639,7 @@ func handleSessionSummary(s *store.Store, cfg MCPConfig, activity *SessionActivi
 			Org:               org,
 		})
 		if err != nil {
-			return mcp.NewToolResultError("Failed to save session summary: " + err.Error()), nil
+			return toolStoreError("Failed to save session summary", err), nil
 		}
 		activity.RecordProjectSave(project)
 
@@ -2680,7 +2693,7 @@ func handleSessionStart(s *store.Store, cfg MCPConfig, activity *SessionActivity
 				addErrorMetadata(result, map[string]any{"session_id": id})
 				return result, nil
 			}
-			return mcp.NewToolResultError("Failed to start session: " + err.Error()), nil
+			return toolStoreError("Failed to start session", err), nil
 		}
 
 		detRes.Project = project
@@ -2725,7 +2738,7 @@ func handleSessionEnd(s *store.Store, cfg MCPConfig, activity *SessionActivity) 
 		project, _ := store.NormalizeProject(detRes.Project)
 
 		if err := s.EndSession(id, summary); err != nil {
-			return mcp.NewToolResultError("Failed to end session: " + err.Error()), nil
+			return toolStoreError("Failed to end session", err), nil
 		}
 
 		activity.ClearSession(defaultSessionID(project))
@@ -2757,7 +2770,7 @@ func handleCapturePassive(s *store.Store, cfg MCPConfig, activity *SessionActivi
 		if sessionID == "" {
 			sessionID, err = resolveFallbackSessionID(s, project, captureProjectEvidence(s, detRes, sessionID, "", cfg.DefaultProject))
 			if err != nil {
-				return mcp.NewToolResultError("Passive capture failed: " + err.Error()), nil
+				return toolStoreError("Passive capture failed", err), nil
 			}
 			_ = ensureImplicitSessionWithCWD(s, sessionID, project, captureProjectEvidence(s, detRes, sessionID, "", cfg.DefaultProject))
 		}
@@ -2774,7 +2787,7 @@ func handleCapturePassive(s *store.Store, cfg MCPConfig, activity *SessionActivi
 			Source:            source,
 		})
 		if err != nil {
-			return mcp.NewToolResultError("Passive capture failed: " + err.Error()), nil
+			return toolStoreError("Passive capture failed", err), nil
 		}
 
 		detRes.Project = project
@@ -2865,7 +2878,7 @@ func handleJudge(s *store.Store, activity *SessionActivity) server.ToolHandlerFu
 		}
 		result, err := s.JudgeRelation(params)
 		if err != nil {
-			return mcp.NewToolResultError(err.Error()), nil
+			return toolStoreError("", err), nil
 		}
 
 		envelope := map[string]any{
@@ -2932,11 +2945,17 @@ func handleCompare(s *store.Store, _ *SessionActivity) server.ToolHandlerFunc {
 		// Resolve integer IDs to sync_ids.
 		obsA, err := s.GetObservation(idA)
 		if err != nil {
-			return mcp.NewToolResultError(fmt.Sprintf("observation id=%d not found: %s", idA, err)), nil
+			if isNotFoundStoreError(err) {
+				return mcp.NewToolResultError(fmt.Sprintf("observation id=%d not found: %s", idA, sanitizeErrorMessage(err.Error()))), nil
+			}
+			return toolStoreError("Failed to load observation", err), nil
 		}
 		obsB, err := s.GetObservation(idB)
 		if err != nil {
-			return mcp.NewToolResultError(fmt.Sprintf("observation id=%d not found: %s", idB, err)), nil
+			if isNotFoundStoreError(err) {
+				return mcp.NewToolResultError(fmt.Sprintf("observation id=%d not found: %s", idB, sanitizeErrorMessage(err.Error()))), nil
+			}
+			return toolStoreError("Failed to load observation", err), nil
 		}
 
 		syncID, err := s.JudgeBySemantic(store.JudgeBySemanticParams{
@@ -2948,7 +2967,7 @@ func handleCompare(s *store.Store, _ *SessionActivity) server.ToolHandlerFunc {
 			Model:      model,
 		})
 		if err != nil {
-			return mcp.NewToolResultError(err.Error()), nil
+			return toolStoreError("", err), nil
 		}
 
 		envelope := map[string]any{
@@ -2982,7 +3001,7 @@ func handleMergeProjects(s *store.Store) server.ToolHandlerFunc {
 
 		result, err := s.MergeExplicitProjectVariants(sources, to)
 		if err != nil {
-			return mcp.NewToolResultError("Merge failed: " + err.Error()), nil
+			return toolStoreError("Merge failed", err), nil
 		}
 
 		msg := fmt.Sprintf("Merged %d source(s) into %q:\n", len(result.SourcesMerged), result.Canonical)
@@ -3834,6 +3853,14 @@ func writeProjectErrorResult(activity *SessionActivity, sessionID string, res pr
 			"token_ttl_seconds": int(ambiguousProjectRecoveryTTL.Seconds()),
 		})
 	}
+	if code == "project_resolution_failed" {
+		if infraCode, retryable, _ := classifyStoreError(err); isInfraErrorCode(infraCode) {
+			addErrorMetadata(result, map[string]any{
+				"cause_code": infraCode,
+				"retryable":  retryable,
+			})
+		}
+	}
 	return result
 }
 
@@ -3932,6 +3959,16 @@ func errorWithMeta(code, msg string, availableProjects []string) *mcp.CallToolRe
 		envelope["hint"] = "Use ownership rescue before updating this historical record, then retry the field update."
 	case "project_mismatch":
 		envelope["hint"] = "Switch to the observation's owning project, then retry the field update."
+	case "invalid_arguments":
+		envelope["hint"] = "Fix the invalid or missing tool argument and retry."
+	case "store_unavailable":
+		envelope["hint"] = "Verify database health and restart Engram before retrying."
+	case "store_busy":
+		envelope["hint"] = "The store is busy or its write queue is full; wait briefly and retry."
+	case "timeout":
+		envelope["hint"] = "The request timed out; wait briefly and retry."
+	case "request_canceled":
+		envelope["hint"] = "The request was canceled before completion; retry if still needed."
 	}
 	out, _ := jsonMarshal(envelope)
 	result := mcp.NewToolResultText(string(out))

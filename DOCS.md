@@ -1400,6 +1400,10 @@ For monorepos, detection now honors the **nearest** `.engram/config.json` at or 
 
 `mem_merge_projects` requires `from` (comma-separated, explicitly named source project names) and `to` (canonical target project name). Case/trim variants and ASCII-space/`-`/`_` separator variants (for example, `foo bar` to `foo-bar` or `foo_bar`) are allowed; unrelated names and missing sources are rejected. It does not accept or auto-detect `project`.
 
+### Error hygiene
+
+Infrastructure and cancellation failures across MCP handlers and the write queue return structured `errorWithMeta` JSON envelopes with `error_code` (`store_unavailable`, `store_busy`, `timeout`, or `request_canceled`), `retryable`, and an actionable `hint` (nested under `error.code` on `mem_consolidate`), distinct from `invalid_arguments` and `not found`. Project-resolution-gated errors preserve `error_code: "project_resolution_failed"` with additive `cause_code` and `retryable` metadata when caused by an unavailable or busy store. Absolute host paths and credential-like tokens are redacted (`<redacted-path>`, `<redacted>`) while preserving relative hints such as `.engram/config.json`, and messages are truncated safely on UTF-8 boundaries to 512 bytes.
+
 ### mem_current_project
 
 Use `mem_current_project` as the first call in a session to inspect the detection result:

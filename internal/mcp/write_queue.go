@@ -96,8 +96,20 @@ func queuedWriteHandler(q *writeQueue, h server.ToolHandlerFunc) server.ToolHand
 		if err == nil {
 			return result, nil
 		}
-		if errors.Is(err, errMCPWriteQueueFull) || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-			return mcppkg.NewToolResultError(fmt.Sprintf("MCP write queue error: %s", err)), nil
+		if errors.Is(err, errMCPWriteQueueFull) {
+			res := errorWithMeta("store_busy", "MCP write queue error: write queue is full; retry shortly", nil)
+			addErrorMetadata(res, map[string]any{"retryable": true})
+			return res, nil
+		}
+		if errors.Is(err, context.DeadlineExceeded) {
+			res := errorWithMeta("timeout", "MCP write queue error: request timed out; retry shortly", nil)
+			addErrorMetadata(res, map[string]any{"retryable": true})
+			return res, nil
+		}
+		if errors.Is(err, context.Canceled) {
+			res := errorWithMeta("request_canceled", "MCP write queue error: request was canceled", nil)
+			addErrorMetadata(res, map[string]any{"retryable": true})
+			return res, nil
 		}
 		return nil, err
 	}

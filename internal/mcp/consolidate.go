@@ -43,13 +43,13 @@ func consolidationPlanJSON(plan *store.ConsolidatePlan) map[string]any {
 }
 
 func consolidationToolError(code string, err error, plan *store.ConsolidatePlan) *mcp.CallToolResult {
-	body := map[string]any{"error": map[string]string{"code": code, "message": err.Error()}}
+	body := map[string]any{"error": map[string]string{"code": code, "message": sanitizeErrorMessage(err.Error())}}
 	if plan != nil {
 		body["plan"] = consolidationPlanJSON(plan)
 	}
 	raw, marshalErr := json.Marshal(body)
 	if marshalErr != nil {
-		return mcp.NewToolResultError("Failed to encode consolidation refusal: " + marshalErr.Error())
+		return mcp.NewToolResultError("Failed to encode consolidation refusal: " + sanitizeErrorMessage(marshalErr.Error()))
 	}
 	return mcp.NewToolResultError(string(raw))
 }
@@ -74,6 +74,10 @@ func handleConsolidate(s *store.Store) server.ToolHandlerFunc {
 				code = "project_mismatch"
 			case errors.Is(err, store.ErrExpectedProjectRequired):
 				code = "invalid_arguments"
+			default:
+				if infraCode, _, safeMsg := classifyStoreError(err); isInfraErrorCode(infraCode) {
+					return consolidationToolError(infraCode, errors.New(safeMsg), nil), nil
+				}
 			}
 			return consolidationToolError(code, err, plan), nil
 		}
