@@ -113,7 +113,7 @@ PRAGMA wal_checkpoint(TRUNCATE);`); err != nil {
 			}
 			defer func() { _ = migrated.Close() }()
 			after := copyLogicalState(t, migrated)
-			for _, table := range []string{"project_aliases", "capture_project_provenance", "session_finalizations", "sync_chunk_delete_evidence", "observation_save_operations", "review_clear_events"} {
+			for _, table := range []string{"project_aliases", "capture_project_provenance", "session_finalizations", "observation_local_access", "sync_chunk_delete_evidence", "observation_save_operations", "review_clear_events"} {
 				var record struct{ Columns, Rows []string }
 				if err := json.Unmarshal([]byte(after[table]), &record); err != nil {
 					t.Fatal(err)

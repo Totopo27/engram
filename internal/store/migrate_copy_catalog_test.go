@@ -291,6 +291,11 @@ func TestMigrateCopyV360CompleteCatalog(t *testing.T) {
 				t.Fatalf("unexpected migrated delete evidence: %s", after["sync_chunk_delete_evidence"])
 			}
 			delete(after, "sync_chunk_delete_evidence")
+			const emptyLocalAccess = `{"Columns":["observation_id","access_count","last_accessed_at"],"Rows":null}`
+			if after["observation_local_access"] != emptyLocalAccess {
+				t.Fatalf("unexpected migrated local access table: %s", after["observation_local_access"])
+			}
+			delete(after, "observation_local_access")
 			// This historical v3.6.0 catalog predates observations.org (PR #776).
 			// Migrating it must ADD that column as NULL on every historical row
 			// -- verify that positively -- and must change nothing else, which

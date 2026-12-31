@@ -448,25 +448,30 @@ func copyValidateDB(db *sql.DB, diagnoseV340 bool) error {
 		}
 	}
 
-	// The immediately preceding catalog differs only by this derived index.
-	// Compare whole catalogs, never admit arbitrary optional objects.
-	withoutEvidence := maps.Clone(current)
-	delete(withoutEvidence, "sync_chunk_delete_evidence")
-	delete(withoutEvidence, "sqlite_autoindex_sync_chunk_delete_evidence_1")
-	if reflect.DeepEqual(actual, withoutEvidence) {
-		return nil
-	}
-	// A complete pre-org/pre-delete-evidence state can already have the modern
-	// FTS and project indexes. Derive that atomic migration delta from current,
-	// keeping every other object and constraint exact; missing stable indexes
-	// must fail here, before ordinary startup could recreate them.
-	beforeOrg := maps.Clone(withoutEvidence)
-	delete(beforeOrg, "idx_obs_org")
-	observation := beforeOrg["observations"]
-	observation.SQL = strings.Replace(observation.SQL, "org TEXT,", "", 1)
-	beforeOrg["observations"] = observation
-	if reflect.DeepEqual(actual, beforeOrg) {
-		return nil
+	// The immediately preceding catalog differs only by this derived index
+	// (and optionally the local-only access telemetry table). Compare whole
+	// catalogs, never admit arbitrary optional objects.
+	currentWithoutAccess := maps.Clone(current)
+	delete(currentWithoutAccess, "observation_local_access")
+	for _, base := range []map[string]copyCatalogObject{current, currentWithoutAccess} {
+		withoutEvidence := maps.Clone(base)
+		delete(withoutEvidence, "sync_chunk_delete_evidence")
+		delete(withoutEvidence, "sqlite_autoindex_sync_chunk_delete_evidence_1")
+		if reflect.DeepEqual(actual, withoutEvidence) {
+			return nil
+		}
+		// A complete pre-org/pre-delete-evidence state can already have the modern
+		// FTS and project indexes. Derive that atomic migration delta from current,
+		// keeping every other object and constraint exact; missing stable indexes
+		// must fail here, before ordinary startup could recreate them.
+		beforeOrg := maps.Clone(withoutEvidence)
+		delete(beforeOrg, "idx_obs_org")
+		observation := beforeOrg["observations"]
+		observation.SQL = strings.Replace(observation.SQL, "org TEXT,", "", 1)
+		beforeOrg["observations"] = observation
+		if reflect.DeepEqual(actual, beforeOrg) {
+			return nil
+		}
 	}
 	// The digest pins every normalized object (kind, owner and SQL), not merely
 	// object names or a set of independently optional migration differences.
@@ -482,20 +487,25 @@ func copyValidateDB(db *sql.DB, diagnoseV340 bool) error {
 		historicalDigest == "5b37d018b943bbcc238390f07e5c6ac96638a736da9d81f30f045664f9f9a2da" {
 		return nil
 	}
-	delete(current, "session_finalizations")
-	delete(current, "sqlite_autoindex_session_finalizations_1")
-	for _, name := range []string{"observations", "sync_delete_tombstones"} {
-		o := current[name]
-		o.SQL = strings.Replace(o.SQL, "superseded_by_sync_id TEXT,", "", 1)
-		current[name] = o
-	}
-	if reflect.DeepEqual(actual, current) {
+	if reflect.DeepEqual(actual, currentWithoutAccess) {
 		return nil
 	}
-	delete(current, "sync_chunk_delete_evidence")
-	delete(current, "sqlite_autoindex_sync_chunk_delete_evidence_1")
-	if reflect.DeepEqual(actual, current) {
-		return nil
+	for _, candidate := range []map[string]copyCatalogObject{current, currentWithoutAccess} {
+		delete(candidate, "session_finalizations")
+		delete(candidate, "sqlite_autoindex_session_finalizations_1")
+		for _, name := range []string{"observations", "sync_delete_tombstones"} {
+			o := candidate[name]
+			o.SQL = strings.Replace(o.SQL, "superseded_by_sync_id TEXT,", "", 1)
+			candidate[name] = o
+		}
+		if reflect.DeepEqual(actual, candidate) {
+			return nil
+		}
+		delete(candidate, "sync_chunk_delete_evidence")
+		delete(candidate, "sqlite_autoindex_sync_chunk_delete_evidence_1")
+		if reflect.DeepEqual(actual, candidate) {
+			return nil
+		}
 	}
 	unsupported := errors.New("unsupported database catalog; use a core supporting this store's exact shape")
 	if diagnoseV340 {

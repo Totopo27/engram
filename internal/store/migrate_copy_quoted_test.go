@@ -128,6 +128,10 @@ func TestMigrateCopySQLiteQuotedHeader(t *testing.T) {
 							t.Fatal("unexpected evidence rows")
 						}
 						delete(after, "sync_chunk_delete_evidence")
+						if after["observation_local_access"] != `{"Columns":["observation_id","access_count","last_accessed_at"],"Rows":null}` {
+							t.Fatalf("unexpected migrated local access table: %s", after["observation_local_access"])
+						}
+						delete(after, "observation_local_access")
 						after = stripObservationsOrgColumn(t, after)
 					}
 					if !reflect.DeepEqual(state, after) {

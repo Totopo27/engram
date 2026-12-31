@@ -997,6 +997,8 @@ func (s *Server) handleGetObservation(w http.ResponseWriter, r *http.Request) {
 		jsonError(w, http.StatusNotFound, "observation not found")
 		return
 	}
+	// Best-effort local-only access reinforcement; never fail a read on transient lock contention.
+	_ = s.store.RecordObservationAccess(obs.ID)
 
 	if r.URL.Query().Get("include_history") != "true" {
 		jsonResponse(w, http.StatusOK, obs)
@@ -1216,9 +1218,22 @@ func (s *Server) handleReviewList(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	obsIDs := make([]int64, len(observations))
+	for i, obs := range observations {
+		obsIDs[i] = obs.ID
+	}
+	accessMap, _ := s.store.GetObservationLocalAccess(obsIDs)
+
 	structured := make([]map[string]any, 0, len(observations))
 	for _, obs := range observations {
-		structured = append(structured, reviewObservationPayload(obs))
+		entry := reviewObservationPayload(obs)
+		stats := store.LocalAccessStatsFor(accessMap, obs.ID)
+		entry["access_count"] = stats.AccessCount
+		entry["usage_signal"] = stats.UsageSignal
+		if stats.LastAccessedAt != "" {
+			entry["last_accessed_at"] = stats.LastAccessedAt
+		}
+		structured = append(structured, entry)
 	}
 
 	jsonResponse(w, http.StatusOK, map[string]any{
