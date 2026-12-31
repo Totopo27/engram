@@ -17,7 +17,7 @@ This is the complete technical reference for Engram. For getting started, see th
 | [Documentation surface catalog](#documentation-surface-catalog) | Audience, authority, status, and review routing for tracked Markdown |
 | [CLI Reference](#cli-reference)                           | General command inventory and detailed CLI links             |
 | [HTTP API](#http-api-endpoints)                           | All REST endpoints with request/response details             |
-| [MCP Tools](#mcp-tools-27-tools)                          | Detailed reference for all 27 memory tools                   |
+| [MCP Tools](#mcp-tools-28-tools)                          | Detailed reference for all 28 memory tools                   |
 | [MCP Project Resolution](#mcp-project-resolution)         | Auto-detection algorithm, response envelope, tool categories |
 | [Memory Protocol](#memory-protocol)                       | When/how agents should use the tools                         |
 | [Project Name Normalization](#project-name-normalization) | Auto-detection, normalization, similar-project warnings      |
@@ -1422,17 +1422,19 @@ Returns success even when cwd is ambiguous — empty `project` + non-empty `avai
 <a id="mcp-tools-23-tools"></a>
 <a id="mcp-tools-25-tools"></a>
 <a id="mcp-tools-26-tools"></a>
+<a id="mcp-tools-27-tools"></a>
 
-## MCP Tools (27 tools)
+## MCP Tools (28 tools)
 
 The optional [core profile](docs/AGENT-SETUP.md#six-tool-core-profile) exposes six
 operations. Use `--tools=core` for MCP alone or launch the supported host with
 `ENGRAM_PROFILE=core` to coordinate its hooks and tools.
 
 The [Go-owned agent contract foundation](docs/AGENT-CONTRACT.md) describes the
-23-tool `agent` profile, not the 27-tool `all` inventory. Agent and admin profiles
+23-tool `agent` profile, not the 28-tool `all` inventory. Agent and admin profiles
 share exactly `mem_judge_many` and `mem_session_finalize`; the admin tools
-`mem_delete`, `mem_stats`, `mem_timeline`, and `mem_merge_projects` remain excluded
+`mem_delete`, `mem_stats`, `mem_timeline`, `mem_merge_projects`, and
+`mem_restore_previous` remain excluded
 from the artifact. The two shared operations and `mem_consolidate` remain
 Go/MCP-only: this foundation adds no Pi support or runtime negotiation.
 

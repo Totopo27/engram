@@ -107,10 +107,10 @@ func TestServerInstructionsUsesCandidateJudgmentIDs(t *testing.T) {
 
 func TestMCPToolInventoryMatchesDocumentation(t *testing.T) {
 	tools := NewServer(newMCPTestStore(t)).ListTools()
-	if len(tools) != 27 {
-		t.Fatalf("registered %d tools, want 27", len(tools))
+	if len(tools) != 28 {
+		t.Fatalf("registered %d tools, want 28", len(tools))
 	}
-	for _, name := range []string{"mem_judge_many", "mem_session_finalize", "mem_consolidate"} {
+	for _, name := range []string{"mem_judge_many", "mem_session_finalize", "mem_consolidate", "mem_restore_previous"} {
 		if tools[name] == nil {
 			t.Errorf("missing integrated tool %s", name)
 		}
@@ -120,10 +120,12 @@ func TestMCPToolInventoryMatchesDocumentation(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, text := range []string{
-		"## MCP Tools (27 tools)",
+		"## MCP Tools (28 tools)",
 		`<a id="mcp-tools-23-tools"></a>`,
 		`<a id="mcp-tools-25-tools"></a>`,
+		`<a id="mcp-tools-27-tools"></a>`,
 		"### mem_consolidate",
+		"### mem_restore_previous",
 	} {
 		if !strings.Contains(string(docs), text) {
 			t.Errorf("MCP documentation missing %q", text)
