@@ -446,6 +446,13 @@ func copyValidateDB(db *sql.DB, diagnoseV340 bool) error {
 		if profile != nil && reflect.DeepEqual(actual, profile) {
 			return nil
 		}
+		if profile != nil {
+			withoutAccess := maps.Clone(profile)
+			delete(withoutAccess, "observation_local_access")
+			if reflect.DeepEqual(actual, withoutAccess) {
+				return nil
+			}
+		}
 	}
 
 	// The immediately preceding catalog differs only by this derived index

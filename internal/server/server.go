@@ -997,10 +997,9 @@ func (s *Server) handleGetObservation(w http.ResponseWriter, r *http.Request) {
 		jsonError(w, http.StatusNotFound, "observation not found")
 		return
 	}
-	// Best-effort local-only access reinforcement; never fail a read on transient lock contention.
-	_ = s.store.RecordObservationAccess(obs.ID)
 
 	if r.URL.Query().Get("include_history") != "true" {
+		_ = s.store.RecordObservationAccess(obs.ID)
 		jsonResponse(w, http.StatusOK, obs)
 		return
 	}
@@ -1028,6 +1027,8 @@ func (s *Server) handleGetObservation(w http.ResponseWriter, r *http.Request) {
 		*store.Observation
 		agentops.ObservationHistory
 	}{Observation: obs, ObservationHistory: page}
+	// Best-effort local-only access reinforcement after history validation succeeds.
+	_ = s.store.RecordObservationAccess(obs.ID)
 	jsonResponse(w, http.StatusOK, response)
 }
 

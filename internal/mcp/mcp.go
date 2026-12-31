@@ -2495,8 +2495,6 @@ func handleGetObservation(s *store.Store, cfg MCPConfig, activities ...*SessionA
 		if err != nil {
 			return mcp.NewToolResultError(fmt.Sprintf("Observation #%d not found", id)), nil
 		}
-		// Best-effort local-only access reinforcement; never fail a read on transient lock contention.
-		_ = s.RecordObservationAccess(obs.ID)
 
 		// Resolve project context from an optional per-call override, then the
 		// process override or cwd (REQ-310, REQ-314). The project does not filter
@@ -2584,6 +2582,8 @@ func handleGetObservation(s *store.Store, cfg MCPConfig, activities ...*SessionA
 		if detErr != nil {
 			return readProjectErrorResult(activity, detRes, detErr), nil
 		}
+		// Best-effort local-only access reinforcement after all validations succeed.
+		_ = s.RecordObservationAccess(obs.ID)
 		return respondWithProject(detRes, result, extra), nil
 	}
 }

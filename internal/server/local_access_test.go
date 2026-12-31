@@ -54,6 +54,16 @@ func TestLocalAccess_HTTP(t *testing.T) {
 		t.Fatalf("unused row should omit last_accessed_at: %+v", before.Observations[0])
 	}
 
+	// Invalid history_cursor (400) must NOT increment access_count.
+	bad := httptest.NewRecorder()
+	h.ServeHTTP(bad, httptest.NewRequest(http.MethodGet, fmt.Sprintf("/observations/%d?include_history=true&history_cursor=bad", id), nil))
+	if bad.Code != http.StatusBadRequest {
+		t.Fatalf("bad history_cursor status=%d want=400", bad.Code)
+	}
+	if stats, err := st.GetObservationLocalAccess([]int64{id}); err != nil || len(stats) != 0 {
+		t.Fatalf("failed history_cursor request incremented access stats: stats=%+v err=%v", stats, err)
+	}
+
 	// Three explicit GET /observations/{id} calls increment access_count to 3 (active_local).
 	for i := 0; i < 3; i++ {
 		gw := httptest.NewRecorder()
