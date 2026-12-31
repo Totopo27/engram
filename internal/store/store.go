@@ -6392,8 +6392,7 @@ func (s *Store) SearchContext(ctx context.Context, query string, opts SearchOpti
 		sqlQ, args = buildSearchLIKEQueryWithColumns(`o.id, ifnull(o.sync_id, '') as sync_id, o.session_id, o.type, o.title, o.content, o.tool_name, o.project,
 	       o.scope, o.org, o.topic_key, o.revision_count, o.duplicate_count, o.last_seen_at, o.review_after, o.pinned, o.created_at, o.updated_at, o.deleted_at, o.superseded_by_sync_id`, shortTerms, opts, timeBounds, limit)
 	} else {
-		sqlQ, args = buildSearchFTSQueryWithColumns(`o.id, ifnull(o.sync_id, '') as sync_id, o.session_id, o.type, o.title, o.content, o.tool_name, o.project,
-	       o.scope, o.org, o.topic_key, o.revision_count, o.duplicate_count, o.last_seen_at, o.review_after, o.pinned, o.created_at, o.updated_at, o.deleted_at, o.superseded_by_sync_id`, ftsQuery, shortTerms, opts, timeBounds, limit)
+		sqlQ, args = buildSearchFTSQuery(ftsQuery, shortTerms, opts, limit)
 	}
 	rows, err := s.queryItContextHook(ctx, sqlQ, args...)
 	if err != nil {
