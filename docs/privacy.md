@@ -18,6 +18,7 @@ To turn it off, set `ENGRAM_NO_UPDATE_CHECK=1`. [GitHub's privacy statement](htt
 | [Engram Cloud](engram-cloud/README.md) | Data from the projects you enroll | The server you configure |
 | Semantic conflict scan (`engram conflicts scan --semantic`) | The memories being compared | The provider behind the `claude` or `opencode` CLI you select |
 | A remote `ENGRAM_URL` | Prompts, memories, and session and project details from the agent integrations that use it | The server at that URL. Unset it to use the local server again |
+| Opt-in hybrid embeddings (`ENGRAM_EMBEDDING_URL` + `ENGRAM_EMBEDDING_MODEL`) | Active observation title/content (during backfill or background embedding) and search query text | The OpenAI-compatible embedding endpoint you configure. Disabled unless both variables are set |
 
 The Claude Code, Codex, and Pi integrations start Engram with Cloud autosync on. Without a configured Cloud server and token, autosync does not start. Once both are set, Engram regularly contacts that server with your token to check for changes, and uploads data only from the projects you enroll.
 

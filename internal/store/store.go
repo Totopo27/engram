@@ -32,6 +32,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"github.com/Gentleman-Programming/engram/v3/internal/embed"
 	projectpkg "github.com/Gentleman-Programming/engram/v3/internal/project"
 	"github.com/Gentleman-Programming/engram/v3/internal/timeutil"
 	sqlite "modernc.org/sqlite"
@@ -938,6 +939,14 @@ type Store struct {
 	generation              *databaseGeneration
 	hooks                   storeHooks
 	readinessDB             *sql.DB
+
+	embedderMu     sync.RWMutex
+	embedder       embed.Embedder
+	hasMinVecScore bool
+	minVecScore    float32
+	embeddingWake  func()
+	vectorCacheMu  sync.Mutex
+	vectorCache    *vectorScanCache
 
 	repairMu        sync.Mutex
 	repairDone      bool
@@ -4785,6 +4794,10 @@ func (s *Store) addPreparedObservation(p AddObservationParams, title, content st
 				if err := s.captureObservationVersionTx(tx, prev); err != nil {
 					return err
 				}
+				clearEmbeddingSQL := ""
+				if prev.Title != title || prev.Content != content {
+					clearEmbeddingSQL = ",\n\t\t\t\t\t     embedding = NULL,\n\t\t\t\t\t     embedding_model = NULL,\n\t\t\t\t\t     embedding_created_at = NULL"
+				}
 				if _, err := s.execHook(tx,
 					`UPDATE observations
 					 SET session_id = ?,
@@ -4797,7 +4810,7 @@ func (s *Store) addPreparedObservation(p AddObservationParams, title, content st
 					     normalized_hash = ?,
 					     revision_count = revision_count + 1,
 					     last_seen_at = datetime('now'),
-					     updated_at = ?
+					     updated_at = ?`+clearEmbeddingSQL+`
 					 WHERE id = ?`,
 					p.SessionID,
 					p.Type,
@@ -4879,6 +4892,9 @@ func (s *Store) addPreparedObservation(p AddObservationParams, title, content st
 	})
 	if err != nil {
 		return AddObservationResult{}, err
+	}
+	if !replayed {
+		s.notifyEmbeddingNeeded()
 	}
 	return AddObservationResult{ID: observationID, Replayed: replayed}, nil
 }
@@ -5800,6 +5816,7 @@ func (s *Store) updateObservation(id int64, p UpdateObservationParams, expected 
 	if err != nil {
 		return nil, err
 	}
+	s.notifyEmbeddingNeeded()
 	return updated, nil
 }
 
@@ -5888,10 +5905,12 @@ func (s *Store) updateObservationTx(tx *sql.Tx, id int64, p UpdateObservationPar
 	// Capture the pre-update state when the user-visible content (title or
 	// body) actually changes (#184). Metadata-only updates (type, scope,
 	// topic_key) do not create a version entry.
+	clearEmbeddingSQL := ""
 	if title != obs.Title || content != obs.Content {
 		if err := s.captureObservationVersionTx(tx, obs); err != nil {
 			return nil, err
 		}
+		clearEmbeddingSQL = ",\n\t\t     embedding = NULL,\n\t\t     embedding_model = NULL,\n\t\t     embedding_created_at = NULL"
 	}
 
 	if _, err := s.execHook(tx,
@@ -5904,7 +5923,7 @@ func (s *Store) updateObservationTx(tx *sql.Tx, id int64, p UpdateObservationPar
 		     topic_key = ?,
 		     normalized_hash = ?,
 		     revision_count = revision_count + 1,
-		     updated_at = ?
+		     updated_at = ?`+clearEmbeddingSQL+`
 		 WHERE id = ? AND deleted_at IS NULL`,
 		typ,
 		title,
@@ -7793,7 +7812,11 @@ func (s *Store) Import(data *ExportData) (*ImportResult, error) {
 			if org == nil {
 				org = existing.Org
 			}
-			if _, err := s.execHook(tx, `UPDATE observations SET session_id = ?, type = ?, title = ?, content = ?, tool_name = CAST(? AS TEXT), project = ?, scope = ?, org = ?, topic_key = ?, normalized_hash = ?, revision_count = ?, duplicate_count = ?, last_seen_at = ?, review_after = ?, pinned = ?, created_at = ?, updated_at = ?, deleted_at = ? WHERE id = ?`,
+			clearEmbeddingSQL := ""
+			if existing.Title != obs.Title || existing.Content != obs.Content {
+				clearEmbeddingSQL = ", embedding = NULL, embedding_model = NULL, embedding_created_at = NULL"
+			}
+			if _, err := s.execHook(tx, `UPDATE observations SET session_id = ?, type = ?, title = ?, content = ?, tool_name = CAST(? AS TEXT), project = ?, scope = ?, org = ?, topic_key = ?, normalized_hash = ?, revision_count = ?, duplicate_count = ?, last_seen_at = ?, review_after = ?, pinned = ?, created_at = ?, updated_at = ?, deleted_at = ?`+clearEmbeddingSQL+` WHERE id = ?`,
 				obs.SessionID, obs.Type, obs.Title, obs.Content, obs.ToolName, obs.Project, normalizeScope(obs.Scope), org, nullableString(normalizeTopicKey(derefString(obs.TopicKey))), hashNormalized(obs.Content), revisionCount, duplicateCount, obs.LastSeenAt, obs.ReviewAfter, obs.Pinned, createdAt, obs.UpdatedAt, obs.DeletedAt, existing.ID); err != nil {
 				return nil, fmt.Errorf("import observation %d: %w", obs.ID, err)
 			}
@@ -8074,6 +8097,9 @@ func (s *Store) Import(data *ExportData) (*ImportResult, error) {
 
 	if err := s.commitHook(tx); err != nil {
 		return nil, fmt.Errorf("import: commit: %w", err)
+	}
+	if result.ObservationsImported > 0 || result.ObservationsUpdated > 0 {
+		s.notifyEmbeddingNeeded()
 	}
 
 	return result, nil
@@ -9247,7 +9273,7 @@ func (s *Store) ApplyPulledMutationPreservingSyncState(targetKey string, mutatio
 
 func (s *Store) applyPulledMutation(targetKey string, mutation SyncMutation, preserveSyncState bool) error {
 	targetKey = normalizeSyncTargetKey(targetKey)
-	return s.withTx(func(tx *sql.Tx) error {
+	err := s.withTx(func(tx *sql.Tx) error {
 		state, err := s.getSyncStateTx(tx, targetKey)
 		if err != nil {
 			return err
@@ -9291,6 +9317,10 @@ func (s *Store) applyPulledMutation(targetKey string, mutation SyncMutation, pre
 		)
 		return err
 	})
+	if err == nil && mutation.Entity == SyncEntityObservation && mutation.Op != SyncOpDelete {
+		s.notifyEmbeddingNeeded()
+	}
+	return err
 }
 
 // relationApplyFailureSyncID derives the sync_apply_deferred key for a failed
@@ -13918,9 +13948,13 @@ func (s *Store) applyObservationUpsertTx(tx *sql.Tx, payload syncObservationPayl
 		payload.Org = existing.Org
 	}
 
+	clearEmbeddingSQL := ""
+	if existing.Title != payload.Title || existing.Content != payload.Content {
+		clearEmbeddingSQL = ", embedding = NULL, embedding_model = NULL, embedding_created_at = NULL"
+	}
 	_, err = s.execHook(tx,
 		`UPDATE observations
-		 SET session_id = ?, type = ?, title = ?, content = ?, tool_name = ?, project = CAST(? AS TEXT), scope = ?, org = ?, topic_key = ?, normalized_hash = ?, revision_count = ?, duplicate_count = ?, last_seen_at = ?, review_after = ?, created_at = ?, updated_at = ?, deleted_at = NULL
+		 SET session_id = ?, type = ?, title = ?, content = ?, tool_name = ?, project = CAST(? AS TEXT), scope = ?, org = ?, topic_key = ?, normalized_hash = ?, revision_count = ?, duplicate_count = ?, last_seen_at = ?, review_after = ?, created_at = ?, updated_at = ?, deleted_at = NULL`+clearEmbeddingSQL+`
 		 WHERE id = ?`,
 		payload.SessionID,
 		payload.Type,

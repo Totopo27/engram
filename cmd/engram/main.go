@@ -758,7 +758,11 @@ func main() {
 		return
 	}
 
-	// Help for backup commands must not resolve configuration or open a store.
+	// Help for backup and embeddings commands must not resolve configuration or open a store.
+	if os.Args[1] == "embeddings" && (len(os.Args) == 2 || slices.Contains(os.Args[2:], "--help") || slices.Contains(os.Args[2:], "-h")) {
+		printEmbeddingsUsage(os.Stdout)
+		return
+	}
 	if os.Args[1] == "export" || os.Args[1] == "import" {
 		for _, arg := range os.Args[2:] {
 			if arg != "--help" {
@@ -922,6 +926,8 @@ func main() {
 		cmdCloud(cfg)
 	case "obsidian-export":
 		cmdObsidianExport(cfg)
+	case "embeddings":
+		cmdEmbeddings(cfg)
 	case "projects":
 		cmdProjects(cfg)
 	case "setup":
@@ -945,7 +951,7 @@ func shouldCheckForUpdates(args []string) bool {
 	}
 	command := strings.ToLower(strings.TrimSpace(args[0]))
 	switch command {
-	case "mcp", "serve", "run", "ps", "stop", "logs", "restart", "protocol-mode", "tui", "doctor", "version", "--version", "-v", "help", "--help", "-h", "init", "hook":
+	case "mcp", "serve", "run", "ps", "stop", "logs", "restart", "protocol-mode", "tui", "doctor", "embeddings", "version", "--version", "-v", "help", "--help", "-h", "init", "hook":
 		return false
 	case "cloud":
 		return len(args) < 2 || strings.ToLower(strings.TrimSpace(args[1])) != "serve"
@@ -1078,6 +1084,8 @@ func serveWith(cfg store.Config, options serveOptions) error {
 	if options.sessionOwned && ctx.Err() != nil {
 		return nil
 	}
+	attachEnvEmbedder(s)
+	embedStop := tryStartEmbeddingWorker(ctx, s)
 
 	srv := newHTTPServer(s, options.port)
 	if startup != nil {
@@ -1135,6 +1143,10 @@ func serveWith(cfg store.Config, options serveOptions) error {
 	// All exit paths stop background work before closing the store.
 	stopBackground := func() {
 		cancel()
+		if embedStop != nil {
+			embedStop()
+			embedStop = nil
+		}
 		if mgrStop != nil {
 			mgrStop()
 			mgrStop = nil
@@ -1352,11 +1364,13 @@ func cmdMCP(cfg store.Config) {
 		fatal(err)
 	}
 	defer s.Close()
+	attachEnvEmbedder(s)
 
 	// Match `engram serve` autosync startup semantics for stdio MCP agents.
 	// Autosync remains opt-in via ENGRAM_CLOUD_AUTOSYNC=1 and never makes MCP
 	// startup fatal when cloud config is missing or invalid.
 	ctx, cancel := context.WithCancel(context.Background())
+	embedStop := tryStartEmbeddingWorker(ctx, s)
 	_, mgrStop := tryStartAutosync(ctx, s, cfg)
 	// stopAutosync is invoked concurrently: cmdMCP's deferred call runs on the
 	// main goroutine while the stdio EOF unwind hook may call it from the
@@ -1365,6 +1379,9 @@ func cmdMCP(cfg store.Config) {
 	stopAutosync := func() {
 		stopAutosyncOnce.Do(func() {
 			cancel()
+			if embedStop != nil {
+				embedStop()
+			}
 			if mgrStop != nil {
 				mgrStop()
 			}
@@ -4266,10 +4283,29 @@ Commands:
                        --watch         Enable auto-sync mode (runs on interval until Ctrl+C)
                        --interval      Sync interval for --watch mode (default: 10m, minimum: 1m)
 
+  embeddings backfill [--project PROJECT|--all] [--batch-size N]
+                     Compute local opt-in embeddings for active observations (requires
+                     ENGRAM_EMBEDDING_URL and ENGRAM_EMBEDDING_MODEL; batch size default: 64)
+
   version            Print version
   help               Show this help
 
 Environment:
+  ENGRAM_EMBEDDING_URL
+                     Optional OpenAI-compatible POST /v1/embeddings endpoint enabling hybrid
+                     search (default: unset/disabled).
+  ENGRAM_EMBEDDING_MODEL
+                     Model identifier sent to ENGRAM_EMBEDDING_URL (required with URL).
+  ENGRAM_EMBEDDING_TIMEOUT_MS
+                     Per-query embedding timeout in ms (default: 300).
+  ENGRAM_EMBEDDING_API_KEY
+                     Optional Bearer token for the embedding endpoint.
+  ENGRAM_EMBEDDING_ASYNC
+                     Background embedding worker in serve/mcp (default: enabled when URL+model
+                     are set; set to 0/false to disable background embedding).
+  ENGRAM_EMBEDDING_MIN_SCORE
+                     Optional fixed minimum cosine similarity in [-1, 1] overriding
+                     self-calibrated vector abstention (default: unset/self-calibrated).
   ENGRAM_DATA_DIR    Engram CLI data directory. Empty or whitespace-only values use the
                      platform default; nonblank values are used as provided (default: ~/.engram)
   ENGRAM_PORT        Override HTTP server port (default: 7437)

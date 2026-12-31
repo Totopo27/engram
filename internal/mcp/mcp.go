@@ -1416,35 +1416,74 @@ func handleSearch(s *store.Store, cfg MCPConfig, activity *SessionActivity) serv
 		sessionID := defaultSessionID(project)
 		activity.RecordToolCall(sessionID)
 
-		results, relationsMap, err := agentops.SearchPreviews(ctx, s, query, store.SearchOptions{
+		searchOpts := store.SearchOptions{
 			Type:      typ,
 			Project:   searchProject,
 			Scope:     scope,
 			Org:       org,
 			Limit:     limit,
 			MatchMode: matchMode,
-		})
+		}
+		var (
+			results      []store.SearchPreviewResult
+			relationsMap map[string]store.ObservationRelations
+			searchMeta   *store.SearchMeta
+			err          error
+		)
+		if s.Embedder() != nil {
+			var meta store.SearchMeta
+			results, meta, relationsMap, err = agentops.SearchHybridPreviews(ctx, s, query, searchOpts)
+			if err == nil {
+				searchMeta = &meta
+			}
+		} else {
+			results, relationsMap, err = agentops.SearchPreviews(ctx, s, query, searchOpts)
+		}
 		if err != nil {
 			return mcp.NewToolResultError(fmt.Sprintf("Search error: %s. Try simpler keywords.", err)), nil
 		}
+		withSearchMeta := func(extra map[string]any) map[string]any {
+			if searchMeta == nil {
+				return extra
+			}
+			if extra == nil {
+				extra = make(map[string]any, 2)
+			}
+			extra["search_mode"] = searchMeta.SearchMode
+			if searchMeta.FallbackReason != "" {
+				extra["fallback_reason"] = searchMeta.FallbackReason
+			}
+			return extra
+		}
 
 		if len(results) == 0 {
+			emptyText := fmt.Sprintf("No memories found for: %q", query)
+			if searchMeta != nil && searchMeta.SearchMode == store.SearchModeLexicalFallback {
+				emptyText += fmt.Sprintf(" [search_mode: %s | reason: %s]", searchMeta.SearchMode, searchMeta.FallbackReason)
+			}
 			// JW4: use respondWithProject even for empty results.
-			return respondWithProject(detRes, fmt.Sprintf("No memories found for: %q", query), nil), nil
+			return respondWithProject(detRes, emptyText, withSearchMeta(nil)), nil
 		}
 
 		summary := agentops.SearchSummary(len(results), matchMode)
 		if compact {
 			resultText := summary + "."
+			if searchMeta != nil && searchMeta.SearchMode == store.SearchModeLexicalFallback {
+				resultText += fmt.Sprintf(" [search_mode: %s | reason: %s]", searchMeta.SearchMode, searchMeta.FallbackReason)
+			}
 			if nudge := activity.NudgeIfNeededForProject(sessionID, project); nudge != "" {
 				resultText += nudge
 			}
-			return respondWithProject(detRes, resultText, map[string]any{"results": store.CompactSearchProjection(results, relationsMap)}), nil
+			return respondWithProject(detRes, resultText, withSearchMeta(map[string]any{"results": store.CompactSearchProjection(results, relationsMap)})), nil
 		}
 
 		var b strings.Builder
 		if !compact {
-			b.WriteString(summary + ":\n\n")
+			b.WriteString(summary)
+			if searchMeta != nil && searchMeta.SearchMode == store.SearchModeLexicalFallback {
+				fmt.Fprintf(&b, " [search_mode: %s | reason: %s]", searchMeta.SearchMode, searchMeta.FallbackReason)
+			}
+			b.WriteString(":\n\n")
 		}
 		anyTruncated := false
 		structuredResults := make([]map[string]any, 0, len(results))
@@ -1552,7 +1591,7 @@ func handleSearch(s *store.Store, cfg MCPConfig, activity *SessionActivity) serv
 		}
 
 		// JW4: use respondWithProject for the success path (REQ-314).
-		return respondWithProject(detRes, resultText, map[string]any{"results": structuredResults}), nil
+		return respondWithProject(detRes, resultText, withSearchMeta(map[string]any{"results": structuredResults})), nil
 	}
 }
 
