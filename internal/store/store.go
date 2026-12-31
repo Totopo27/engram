@@ -1808,6 +1808,10 @@ func (s *Store) migrateWithObservationCheck(ctx context.Context, checked *observ
 		{name: "pinned", definition: "BOOLEAN NOT NULL DEFAULT 0"},
 		{name: "updated_at", definition: "TEXT NOT NULL DEFAULT ''"},
 		{name: "deleted_at", definition: "TEXT"},
+		// Mirror org (#776): keep provenance in the primary observations batch
+		// and legacy rebuild so memConflictObsCols stays intact with no extra
+		// PRAGMA table_info(observations) read at startup.
+		{name: "provenance", definition: "TEXT NOT NULL DEFAULT 'unknown'"},
 	}
 	if err := s.addColumnsIfNotExists("observations", observationColumns...); err != nil {
 		return err
@@ -1966,13 +1970,6 @@ func (s *Store) migrateWithObservationCheck(ctx context.Context, checked *observ
 	// the memory_relations table so it stays outside the observation column-batch
 	// window asserted by TestObservationSchemaInitialColumnBatch.
 	if _, err := s.execHook(s.db, `CREATE INDEX IF NOT EXISTS idx_obs_org ON observations(org)`); err != nil {
-		return err
-	}
-	// Added after memory_relations so TestObservationSchemaInitialColumnBatch
-	// keeps measuring only the original six-column batch.
-	if err := s.addColumnsIfNotExists("observations",
-		migrationColumn{name: "provenance", definition: "TEXT NOT NULL DEFAULT 'unknown'"},
-	); err != nil {
 		return err
 	}
 
@@ -14480,6 +14477,7 @@ func (s *Store) migrateLegacyObservationsTable() error {
 			-- and the source may not have the column at all when this runs in
 			-- isolation. It stays NULL for every migrated row, as it must.
 			org TEXT,
+			provenance TEXT NOT NULL DEFAULT 'unknown',
 			FOREIGN KEY (session_id) REFERENCES sessions(id)
 		);
 	`); err != nil {
