@@ -46,7 +46,7 @@ func handleSearchPrompts(s *store.Store, cfg MCPConfig, activity *SessionActivit
 		}
 		prompts, err := s.SearchPrompts(query, res.Project, intArg(req, "limit", 10))
 		if err != nil {
-			return mcp.NewToolResultError(fmt.Sprintf("Search prompts error: %s", err)), nil
+			return toolStoreError("Failed to search prompts", err), nil
 		}
 		if prompts == nil {
 			prompts = []store.Prompt{}
