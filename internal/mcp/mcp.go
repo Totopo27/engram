@@ -529,6 +529,12 @@ func registerToolsWithQueue(srv *server.MCPServer, s *store.Store, cfg MCPConfig
 				mcp.WithString("org",
 					mcp.Description("Filter by org — a free-text grouping axis orthogonal to scope. Omit to apply no org filter."),
 				),
+				mcp.WithString("since",
+					mcp.Description("Filter memories created at or after this ISO 8601 date (YYYY-MM-DD) or RFC3339 timestamp. Omit for no lower bound."),
+				),
+				mcp.WithString("until",
+					mcp.Description("Filter memories created at or before this ISO 8601 date (YYYY-MM-DD, inclusive end of UTC day) or RFC3339 timestamp. Omit for no upper bound."),
+				),
 				mcp.WithString("match_mode",
 					mcp.Description("Token matching. Omit for the default: any token matches, with the first half of the results reserved for the best full matches and the rest by relevance. \"any\": any token matches, by relevance only. \"all\": every token must match (FTS5 AND) and nothing may be returned. Any other value returns an error."),
 				),
@@ -1371,6 +1377,8 @@ func handleSearch(s *store.Store, cfg MCPConfig, activity *SessionActivity) serv
 		scope, _ := req.GetArguments()["scope"].(string)
 		org, _ := req.GetArguments()["org"].(string)
 		org = strings.TrimSpace(org)
+		since, _ := req.GetArguments()["since"].(string)
+		until, _ := req.GetArguments()["until"].(string)
 		matchMode, _ := req.GetArguments()["match_mode"].(string)
 		responseFormat, _ := req.GetArguments()["response_format"].(string)
 		allProjects := boolArg(req, "all_projects", false)
@@ -1423,8 +1431,13 @@ func handleSearch(s *store.Store, cfg MCPConfig, activity *SessionActivity) serv
 			Org:       org,
 			Limit:     limit,
 			MatchMode: matchMode,
+			Since:     since,
+			Until:     until,
 		})
 		if err != nil {
+			if errors.Is(err, store.ErrInvalidTimeRange) {
+				return mcp.NewToolResultError(fmt.Sprintf("Invalid arguments: %s", err)), nil
+			}
 			return mcp.NewToolResultError(fmt.Sprintf("Search error: %s. Try simpler keywords.", err)), nil
 		}
 

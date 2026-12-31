@@ -1,6 +1,6 @@
 {
   "contract_id": "engram.agent-contract/v1",
-  "digest": "de317ee5cbe964fa737f5036d1608f8107bd2e7ecbc133b34be704232bba3a48",
+  "digest": "6f6ef3d59f110b4acd541e196bb77adbe19d5bc639c19819fd138cf027e0def3",
   "operations": {
     "mem_capture_passive": {
       "annotations": {
@@ -801,8 +801,16 @@
             "description": "Filter by scope: project, personal, or global. Omit to apply no scope filter.",
             "type": "string"
           },
+          "since": {
+            "description": "Filter memories created at or after this ISO 8601 date (YYYY-MM-DD) or RFC3339 timestamp. Omit for no lower bound.",
+            "type": "string"
+          },
           "type": {
             "description": "Filter by type: tool_use, file_change, command, file_read, search, manual, decision, architecture, bugfix, pattern",
+            "type": "string"
+          },
+          "until": {
+            "description": "Filter memories created at or before this ISO 8601 date (YYYY-MM-DD, inclusive end of UTC day) or RFC3339 timestamp. Omit for no upper bound.",
             "type": "string"
           }
         },

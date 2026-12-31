@@ -1521,7 +1521,7 @@ func cmdTUI(cfg store.Config) {
 
 func cmdSearch(cfg store.Config) {
 	if len(os.Args) < 3 {
-		fmt.Fprintln(os.Stderr, "usage: engram search <query> [--type TYPE] [--project PROJECT|--all] [--scope SCOPE] [--org ORG] [--limit N] [--match all|any]")
+		fmt.Fprintln(os.Stderr, "usage: engram search <query> [--type TYPE] [--project PROJECT|--all] [--scope SCOPE] [--org ORG] [--since DATE|RFC3339] [--until DATE|RFC3339] [--limit N] [--match all|any]")
 		exitFunc(1)
 	}
 
@@ -1568,6 +1568,22 @@ func cmdSearch(cfg store.Config) {
 				return
 			}
 			opts.Org = strings.TrimSpace(os.Args[i+1])
+			i++
+		case "--since":
+			if i+1 >= len(os.Args) || strings.HasPrefix(os.Args[i+1], "-") {
+				fmt.Fprintln(os.Stderr, "error: --since requires a value")
+				exitFunc(1)
+				return
+			}
+			opts.Since = strings.TrimSpace(os.Args[i+1])
+			i++
+		case "--until":
+			if i+1 >= len(os.Args) || strings.HasPrefix(os.Args[i+1], "-") {
+				fmt.Fprintln(os.Stderr, "error: --until requires a value")
+				exitFunc(1)
+				return
+			}
+			opts.Until = strings.TrimSpace(os.Args[i+1])
 			i++
 		default:
 			queryParts = append(queryParts, os.Args[i])

@@ -317,6 +317,8 @@ type SearchOptions struct {
 	Org       string `json:"org,omitempty"`
 	Limit     int    `json:"limit,omitempty"`
 	MatchMode string `json:"match_mode,omitempty"` // "" (default: any term, full matches first) | "any" | "all"
+	Since     string `json:"since,omitempty"`
+	Until     string `json:"until,omitempty"`
 }
 
 type AddObservationParams struct {
@@ -6287,12 +6289,16 @@ func (s *Store) SearchContext(ctx context.Context, query string, opts SearchOpti
 		return nil, err
 	}
 
-	// Validate match_mode early so invalid values always error regardless of query shape.
+	// Validate match_mode and time bounds early so invalid values always error regardless of query shape.
 	switch opts.MatchMode {
 	case "", "all", "any":
 		// valid
 	default:
 		return nil, fmt.Errorf("invalid match_mode %q: must be \"all\" or \"any\"", opts.MatchMode)
+	}
+	timeBounds, err := parseSearchTimeBounds(opts.Since, opts.Until)
+	if err != nil {
+		return nil, err
 	}
 
 	if err := validateFTSQueryLength(query); err != nil {
@@ -6341,6 +6347,7 @@ func (s *Store) SearchContext(ctx context.Context, query string, opts SearchOpti
 			tkSQL += " AND org = ?"
 			tkArgs = append(tkArgs, opts.Org)
 		}
+		tkSQL, tkArgs = appendSearchTimeFilterSQL(tkSQL, tkArgs, "created_at", timeBounds)
 
 		tkSQL += " ORDER BY updated_at DESC LIMIT ?"
 		tkArgs = append(tkArgs, limit)
@@ -6382,9 +6389,11 @@ func (s *Store) SearchContext(ctx context.Context, query string, opts SearchOpti
 		return nil, err
 	}
 	if onlyShort {
-		sqlQ, args = buildSearchLIKEQuery(shortTerms, opts, limit)
+		sqlQ, args = buildSearchLIKEQueryWithColumns(`o.id, ifnull(o.sync_id, '') as sync_id, o.session_id, o.type, o.title, o.content, o.tool_name, o.project,
+	       o.scope, o.org, o.topic_key, o.revision_count, o.duplicate_count, o.last_seen_at, o.review_after, o.pinned, o.created_at, o.updated_at, o.deleted_at, o.superseded_by_sync_id`, shortTerms, opts, timeBounds, limit)
 	} else {
-		sqlQ, args = buildSearchFTSQuery(ftsQuery, shortTerms, opts, limit)
+		sqlQ, args = buildSearchFTSQueryWithColumns(`o.id, ifnull(o.sync_id, '') as sync_id, o.session_id, o.type, o.title, o.content, o.tool_name, o.project,
+	       o.scope, o.org, o.topic_key, o.revision_count, o.duplicate_count, o.last_seen_at, o.review_after, o.pinned, o.created_at, o.updated_at, o.deleted_at, o.superseded_by_sync_id`, ftsQuery, shortTerms, opts, timeBounds, limit)
 	}
 	rows, err := s.queryItContextHook(ctx, sqlQ, args...)
 	if err != nil {
@@ -6453,6 +6462,10 @@ func (s *Store) SearchPreviewsContext(ctx context.Context, query string, opts Se
 	default:
 		return nil, fmt.Errorf("invalid match_mode %q: must be \"all\" or \"any\"", opts.MatchMode)
 	}
+	timeBounds, err := parseSearchTimeBounds(opts.Since, opts.Until)
+	if err != nil {
+		return nil, err
+	}
 	if err := validateFTSQueryLength(query); err != nil {
 		return nil, err
 	}
@@ -6498,6 +6511,7 @@ func (s *Store) SearchPreviewsContext(ctx context.Context, query string, opts Se
 			tkSQL += " AND org = ?"
 			tkArgs = append(tkArgs, opts.Org)
 		}
+		tkSQL, tkArgs = appendSearchTimeFilterSQL(tkSQL, tkArgs, "created_at", timeBounds)
 		tkSQL += " ORDER BY updated_at DESC LIMIT ?"
 		tkArgs = append(tkArgs, limit)
 
@@ -6531,9 +6545,13 @@ func (s *Store) SearchPreviewsContext(ctx context.Context, query string, opts Se
 		return nil, err
 	}
 	if onlyShort {
-		sqlQ, args = buildSearchPreviewLIKEQuery(shortTerms, opts, limit)
+		sqlQ, args = buildSearchLIKEQueryWithColumns(`o.id, ifnull(o.sync_id, '') as sync_id, o.type, o.title,
+	       substr(o.content, 1, 300) as preview, length(o.content) > 300 as truncated,
+	       o.project, o.topic_key, o.scope, o.org, o.review_after, o.pinned, o.created_at`, shortTerms, opts, timeBounds, limit)
 	} else {
-		sqlQ, args = buildSearchPreviewFTSQuery(ftsQuery, shortTerms, opts, limit)
+		sqlQ, args = buildSearchFTSQueryWithColumns(`o.id, ifnull(o.sync_id, '') as sync_id, o.type, o.title,
+	       substr(o.content, 1, 300) as preview, length(o.content) > 300 as truncated,
+	       o.project, o.topic_key, o.scope, o.org, o.review_after, o.pinned, o.created_at`, ftsQuery, shortTerms, opts, timeBounds, limit)
 	}
 	rows, err := s.queryItContextHook(ctx, sqlQ, args...)
 	if err != nil {
@@ -6598,17 +6616,12 @@ func buildSearchPromptsFTSQuery(ftsQuery, project string, limit int) (string, []
 }
 
 func buildSearchFTSQuery(ftsQuery string, shortTerms []string, opts SearchOptions, limit int) (string, []any) {
+	bounds, _ := parseSearchTimeBounds(opts.Since, opts.Until)
 	return buildSearchFTSQueryWithColumns(`o.id, ifnull(o.sync_id, '') as sync_id, o.session_id, o.type, o.title, o.content, o.tool_name, o.project,
-	       o.scope, o.org, o.topic_key, o.revision_count, o.duplicate_count, o.last_seen_at, o.review_after, o.pinned, o.created_at, o.updated_at, o.deleted_at, o.superseded_by_sync_id`, ftsQuery, shortTerms, opts, limit)
+	       o.scope, o.org, o.topic_key, o.revision_count, o.duplicate_count, o.last_seen_at, o.review_after, o.pinned, o.created_at, o.updated_at, o.deleted_at, o.superseded_by_sync_id`, ftsQuery, shortTerms, opts, bounds, limit)
 }
 
-func buildSearchPreviewFTSQuery(ftsQuery string, shortTerms []string, opts SearchOptions, limit int) (string, []any) {
-	return buildSearchFTSQueryWithColumns(`o.id, ifnull(o.sync_id, '') as sync_id, o.type, o.title,
-	       substr(o.content, 1, 300) as preview, length(o.content) > 300 as truncated,
-	       o.project, o.topic_key, o.scope, o.org, o.review_after, o.pinned, o.created_at`, ftsQuery, shortTerms, opts, limit)
-}
-
-func buildSearchFTSQueryWithColumns(columns, ftsQuery string, shortTerms []string, opts SearchOptions, limit int) (string, []any) {
+func buildSearchFTSQueryWithColumns(columns, ftsQuery string, shortTerms []string, opts SearchOptions, bounds searchTimeBounds, limit int) (string, []any) {
 	rawRank := fmt.Sprintf(
 		"bm25(observations_fts, %.1f, %.1f, 0.0, 0.0, 0.0, %.1f)",
 		searchFTSTitleWeight,
@@ -6659,6 +6672,7 @@ func buildSearchFTSQueryWithColumns(columns, ftsQuery string, shortTerms []strin
 		sqlQ += " AND o.org = ?"
 		args = append(args, opts.Org)
 	}
+	sqlQ, args = appendSearchTimeFilterSQL(sqlQ, args, "o.created_at", bounds)
 
 	sqlQ += " ORDER BY " + compositeRank + " ASC, COALESCE(NULLIF(o.sync_id, ''), printf('%020d', o.id)) ASC, o.id ASC LIMIT ?"
 	return sqlQ, append(args, limit)
@@ -6814,17 +6828,6 @@ func escapeLIKE(term string) string {
 	return strings.ReplaceAll(term, `_`, `\_`)
 }
 
-func buildSearchLIKEQuery(terms []string, opts SearchOptions, limit int) (string, []any) {
-	return buildSearchLIKEQueryWithColumns(`o.id, ifnull(o.sync_id, '') as sync_id, o.session_id, o.type, o.title, o.content, o.tool_name, o.project,
-	       o.scope, o.org, o.topic_key, o.revision_count, o.duplicate_count, o.last_seen_at, o.review_after, o.pinned, o.created_at, o.updated_at, o.deleted_at, o.superseded_by_sync_id`, terms, opts, limit)
-}
-
-func buildSearchPreviewLIKEQuery(terms []string, opts SearchOptions, limit int) (string, []any) {
-	return buildSearchLIKEQueryWithColumns(`o.id, ifnull(o.sync_id, '') as sync_id, o.type, o.title,
-	       substr(o.content, 1, 300) as preview, length(o.content) > 300 as truncated,
-	       o.project, o.topic_key, o.scope, o.org, o.review_after, o.pinned, o.created_at`, terms, opts, limit)
-}
-
 // searchLIKETermGroups builds one escaped condition per term over the columns
 // observations_fts indexes.
 func searchLIKETermGroups(terms []string) (groups []string, args []any) {
@@ -6838,7 +6841,7 @@ func searchLIKETermGroups(terms []string) (groups []string, args []any) {
 	return groups, args
 }
 
-func buildSearchLIKEQueryWithColumns(columns string, terms []string, opts SearchOptions, limit int) (string, []any) {
+func buildSearchLIKEQueryWithColumns(columns string, terms []string, opts SearchOptions, bounds searchTimeBounds, limit int) (string, []any) {
 	sqlQ := `
 		SELECT ` + columns + `,
 		       0.0 AS rank
@@ -6867,6 +6870,7 @@ func buildSearchLIKEQueryWithColumns(columns string, terms []string, opts Search
 		sqlQ += " AND o.org = ?"
 		args = append(args, opts.Org)
 	}
+	sqlQ, args = appendSearchTimeFilterSQL(sqlQ, args, "o.created_at", bounds)
 	sqlQ += " ORDER BY datetime(o.updated_at) DESC, o.id DESC LIMIT ?"
 	return sqlQ, append(args, limit)
 }

@@ -950,11 +950,13 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request) {
 		Org:       strings.TrimSpace(params.Get("org")),
 		Limit:     queryInt(r, "limit", 10),
 		MatchMode: matchMode,
+		Since:     strings.TrimSpace(params.Get("since")),
+		Until:     strings.TrimSpace(params.Get("until")),
 	}
 	if responseFormat == "compact" {
 		previews, relations, searchErr := agentops.SearchPreviews(r.Context(), s.store, query, opts)
 		if searchErr != nil {
-			if errors.Is(searchErr, store.ErrFTSQueryTooLarge) {
+			if errors.Is(searchErr, store.ErrFTSQueryTooLarge) || errors.Is(searchErr, store.ErrInvalidTimeRange) {
 				jsonError(w, http.StatusBadRequest, searchErr.Error())
 				return
 			}
@@ -970,7 +972,7 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request) {
 	}
 	results, err := s.store.SearchContext(r.Context(), query, opts)
 	if err != nil {
-		if errors.Is(err, store.ErrFTSQueryTooLarge) {
+		if errors.Is(err, store.ErrFTSQueryTooLarge) || errors.Is(err, store.ErrInvalidTimeRange) {
 			jsonError(w, http.StatusBadRequest, err.Error())
 			return
 		}

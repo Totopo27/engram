@@ -189,7 +189,7 @@ engram mcp                    Start stdio MCP server
 engram tui                    Launch terminal UI
 engram test [suite]            Run isolated self-tests [--quick] [--json]
 engram init [name]             Initialize .engram/config.json [--force]
-engram search <query>         Search memories [--project P|--all] [--match all|any]
+engram search <query>         Search memories [--project P|--all] [--since DATE|RFC3339] [--until DATE|RFC3339] [--match all|any]
 engram save <title> <msg>     Save a memory [--project P]
 engram delete <obs_id>        Delete an observation [--hard]
 engram delete session <id>    Delete an empty session
@@ -478,8 +478,9 @@ search tools (which return a tool error). Relation-candidate queries and batched
 conflict-scan source titles share the byte bound; their FTS-only path does not
 use the LIKE term cap. Valid inputs are not silently truncated by this policy.
 
-- `GET /search` — FTS5 search. Query: `?q=QUERY&type=TYPE&project=PROJECT&scope=SCOPE&org=ORG&limit=N&match_mode=any|all&response_format=compact`
+- `GET /search` — FTS5 search. Query: `?q=QUERY&type=TYPE&project=PROJECT&scope=SCOPE&org=ORG&since=DATE|RFC3339&until=DATE|RFC3339&limit=N&match_mode=any|all&response_format=compact`
   - `org` is trimmed; a nonblank value returns only observations with that org, and an omitted or blank value applies no org filter.
+  - `since` and `until` optionally bound `created_at` using ISO 8601 dates (`YYYY-MM-DD`, UTC; date-only `until` includes the full UTC day) or RFC3339/SQLite UTC timestamps. Malformed or inverted bounds return `400`.
   - With `response_format` omitted or empty: `200` with the existing JSON array of full search results.
   - No-result example: `GET /search?q=definitely-no-hit` returns `200` with `[]` (never `null`).
   - Opt in with `response_format=compact`: `200` with `{"result":"Found N memories, best full matches first, then by relevance (they may not contain every term; if they are off topic, try other keywords).","results":[...]}`, or `"Found N memories."` with `match_mode=all`. Each entry has `id`, `sync_id`, `title`, `type`, `state`, `scope`, `pinned`, `preview`, and `truncated`; `project`, nonempty `topic_key`, and `review_after` are conditional. Optional `relations` contains `as_source` and `as_target` annotations, matching MCP compact search semantics.
@@ -1438,7 +1439,7 @@ Go/MCP-only: this foundation adds no Pi support or runtime negotiation.
 
 ### mem_search
 
-Search persistent memory across all sessions. Supports FTS5 full-text search with type/project/scope/limit filters.
+Search persistent memory across all sessions. Supports FTS5 full-text search with type/project/scope/org/since/until/limit filters. Optional `since` and `until` filter `created_at` using ISO 8601 dates (`YYYY-MM-DD`, UTC; date-only `until` is inclusive through the end of that UTC day) or RFC3339/SQLite UTC timestamps.
 
 Query with 2-3 distinctive keywords in the language the memories are stored in, not a full sentence.
 
