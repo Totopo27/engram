@@ -538,6 +538,9 @@ func registerToolsWithQueue(srv *server.MCPServer, s *store.Store, cfg MCPConfig
 				mcp.WithNumber("limit",
 					mcp.Description("Max results (default: 10, max: 20)"),
 				),
+				mcp.WithBoolean("include_sources",
+					mcp.Description("When true, attach bounded, redacted raw source prompts from matched sessions and direct prompt search (including zero-memory rescue). Defaults to false."),
+				),
 			),
 			handleSearch(s, cfg, activity),
 		)
@@ -1374,6 +1377,7 @@ func handleSearch(s *store.Store, cfg MCPConfig, activity *SessionActivity) serv
 		matchMode, _ := req.GetArguments()["match_mode"].(string)
 		responseFormat, _ := req.GetArguments()["response_format"].(string)
 		allProjects := boolArg(req, "all_projects", false)
+		includeSources := boolArg(req, "include_sources", false)
 		limit := intArg(req, "limit", 10)
 
 		// Validate match_mode before any project resolution or DB work.
@@ -1428,18 +1432,54 @@ func handleSearch(s *store.Store, cfg MCPConfig, activity *SessionActivity) serv
 			return mcp.NewToolResultError(fmt.Sprintf("Search error: %s. Try simpler keywords.", err)), nil
 		}
 
+		var sources []store.SourcePrompt
+		if includeSources {
+			var srcErr error
+			sources, srcErr = agentops.SearchSourcePrompts(ctx, s, query, results, store.SourcePromptOptions{
+				Project:   searchProject,
+				MatchMode: matchMode,
+			})
+			if srcErr != nil {
+				return mcp.NewToolResultError(fmt.Sprintf("Search error: %s. Try simpler keywords.", srcErr)), nil
+			}
+		}
+
 		if len(results) == 0 {
-			// JW4: use respondWithProject even for empty results.
-			return respondWithProject(detRes, fmt.Sprintf("No memories found for: %q", query), nil), nil
+			if !includeSources {
+				// JW4: use respondWithProject even for empty results.
+				return respondWithProject(detRes, fmt.Sprintf("No memories found for: %q", query), nil), nil
+			}
+			var resultText string
+			if compact {
+				resultText = fmt.Sprintf("Found 0 memories and %d matching source prompts.", len(sources))
+			} else {
+				var b strings.Builder
+				fmt.Fprintf(&b, "Found 0 memories and %d matching source prompts.\n", len(sources))
+				if len(sources) > 0 {
+					writeSourcePromptsMarkdown(&b, sources)
+				}
+				resultText = b.String()
+			}
+			if nudge := activity.NudgeIfNeededForProject(sessionID, project); nudge != "" {
+				resultText += nudge
+			}
+			return respondWithProject(detRes, resultText, map[string]any{"results": []map[string]any{}, "sources": sources}), nil
 		}
 
 		summary := agentops.SearchSummary(len(results), matchMode)
 		if compact {
 			resultText := summary + "."
+			if includeSources && len(sources) > 0 {
+				resultText += fmt.Sprintf(" (+%d source prompts)", len(sources))
+			}
 			if nudge := activity.NudgeIfNeededForProject(sessionID, project); nudge != "" {
 				resultText += nudge
 			}
-			return respondWithProject(detRes, resultText, map[string]any{"results": store.CompactSearchProjection(results, relationsMap)}), nil
+			payload := map[string]any{"results": store.CompactSearchProjection(results, relationsMap)}
+			if includeSources {
+				payload["sources"] = sources
+			}
+			return respondWithProject(detRes, resultText, payload), nil
 		}
 
 		var b strings.Builder
@@ -1545,14 +1585,37 @@ func handleSearch(s *store.Store, cfg MCPConfig, activity *SessionActivity) serv
 		if !compact && anyTruncated {
 			fmt.Fprintf(&b, "---\nResults above are previews (300 chars). To read the full content of a specific memory, call mem_get_observation(id: <ID>).\n")
 		}
+		if !compact && includeSources && len(sources) > 0 {
+			writeSourcePromptsMarkdown(&b, sources)
+		}
 
 		resultText := b.String()
 		if nudge := activity.NudgeIfNeededForProject(sessionID, project); nudge != "" {
 			resultText += nudge
 		}
 
+		payload := map[string]any{"results": structuredResults}
+		if includeSources {
+			payload["sources"] = sources
+		}
 		// JW4: use respondWithProject for the success path (REQ-314).
-		return respondWithProject(detRes, resultText, map[string]any{"results": structuredResults}), nil
+		return respondWithProject(detRes, resultText, payload), nil
+	}
+}
+
+func writeSourcePromptsMarkdown(b *strings.Builder, sources []store.SourcePrompt) {
+	b.WriteString("\n## Source Prompts\n\n")
+	for i, sp := range sources {
+		preview := sp.Preview
+		if sp.Truncated {
+			preview += " [preview]"
+		}
+		projectDisplay := ""
+		if sp.Project != "" {
+			projectDisplay = fmt.Sprintf(" | project: %s", sp.Project)
+		}
+		fmt.Fprintf(b, "[S%d] prompt#%d (%s) — session: %s%s | %s\n    %s\n\n",
+			i+1, sp.ID, sp.MatchKind, sp.SessionID, projectDisplay, timeutil.FormatLocal(sp.CreatedAt), preview)
 	}
 }
 

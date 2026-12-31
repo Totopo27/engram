@@ -138,3 +138,14 @@ for (const [label, params, message, code, expected] of [
     });
   });
 }
+
+test("mem_search exposes and forwards optional include_sources boolean", async () => {
+  await withSearch(async ({ tool, execute, requests }) => {
+    const field = tool.parameters.args[0].include_sources;
+    assert.ok(field, "include_sources must be exposed");
+    assert.equal(field.kind, "Optional");
+    assert.equal(field.args[0].kind, "Boolean");
+    await execute({ query: "flag", response_format: "compact", include_sources: true });
+    assert.deepEqual(requests, ["/search?q=flag&project=engram&response_format=compact&include_sources=true"]);
+  });
+});

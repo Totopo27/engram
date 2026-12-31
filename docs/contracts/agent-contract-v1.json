@@ -1,6 +1,6 @@
 {
   "contract_id": "engram.agent-contract/v1",
-  "digest": "de317ee5cbe964fa737f5036d1608f8107bd2e7ecbc133b34be704232bba3a48",
+  "digest": "2b07e395f7c90ecb4c7c6d0d63858662a9ca42b511b78e3eded82bcf8f2774f0",
   "operations": {
     "mem_capture_passive": {
       "annotations": {
@@ -771,6 +771,10 @@
         "properties": {
           "all_projects": {
             "description": "Search across every project instead of the current one. When true, the project argument is ignored and results may come from any project. Useful for recalling decisions logged elsewhere when you don't know the project key.",
+            "type": "boolean"
+          },
+          "include_sources": {
+            "description": "When true, attach bounded, redacted raw source prompts from matched sessions and direct prompt search (including zero-memory rescue). Defaults to false.",
             "type": "boolean"
           },
           "limit": {
