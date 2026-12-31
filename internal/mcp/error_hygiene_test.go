@@ -109,7 +109,7 @@ func TestErrorHygiene_ClassifyAndSanitize(t *testing.T) {
 	})
 
 	t.Run("sanitize paths secrets and utf8 truncation", func(t *testing.T) {
-		msg := `open C:\Users\alice\AppData\Local\engram\engram.db D:/data/engram.db \\fileserver\share\engram.db /home/bob/.engram/engram.db /Users/bob/Library/engram.db /tmp/foo/bar.db /usr/local/engram /srv/engram/db /data/engram /run/engram.sock failed with Bearer "abc.def.ghi" Basic dXNlcjpwYXNz sk-secretkey123456 ghp_abcdef123456 api_key="mysecret" token='tok123' {"password": "pw123"}; check .engram/config.json`
+		msg := `open C:\Users\alice\AppData\Local\engram\engram.db D:/data/engram.db \\fileserver\share\engram.db /home/bob/.engram/engram.db /Users/bob/Library/engram.db /tmp/foo/bar.db /usr/local/engram /srv/engram/db /data/engram /run/engram.sock failed with Bearer "abc.def.ghi" Basic dXNlcjpwYXNz sk-secretkey123456 ghp_abcdef123456 api_key="mysecret" token='tok123' {"password": "pw123"}; see https://example.com/api and http://localhost:8080; check .engram/config.json`
 		sanitized := sanitizeErrorMessage(msg)
 		for _, leak := range []string{
 			`C:\Users\alice`, `D:/data/engram.db`, `\\fileserver\share`,
@@ -120,8 +120,10 @@ func TestErrorHygiene_ClassifyAndSanitize(t *testing.T) {
 				t.Errorf("sanitized leaked %q: %s", leak, sanitized)
 			}
 		}
-		if !strings.Contains(sanitized, ".engram/config.json") {
-			t.Errorf("relative hint .engram/config.json should be preserved: %s", sanitized)
+		for _, keep := range []string{".engram/config.json", "https://example.com/api", "http://localhost:8080"} {
+			if !strings.Contains(sanitized, keep) {
+				t.Errorf("expected %q to be preserved: %s", keep, sanitized)
+			}
 		}
 		if !strings.Contains(sanitized, "<redacted-path>") || !strings.Contains(sanitized, "<redacted>") {
 			t.Errorf("expected redaction markers in %s", sanitized)
@@ -351,4 +353,26 @@ func TestErrorHygiene_WriteQueueStructuredErrors(t *testing.T) {
 			t.Fatalf("unexpected canceled envelope: %+v", body)
 		}
 	})
+}
+
+func TestErrorHygiene_DoctorPreservesInvalidCheck(t *testing.T) {
+	s := newMCPTestStore(t)
+	if err := s.CreateSession("eh-doc", "alpha", "/tmp/alpha"); err != nil {
+		t.Fatal(err)
+	}
+	res, err := handleDoctor(s, MCPConfig{DefaultProject: "alpha"})(context.Background(), mcppkg.CallToolRequest{
+		Params: mcppkg.CallToolParams{Arguments: map[string]any{"project": "alpha", "check": "nonexistent_check"}},
+	})
+	if err != nil || !res.IsError {
+		t.Fatalf("expected doctor error report, got res=%+v err=%v", res, err)
+	}
+	body := callResultJSON(t, res)
+	checks, ok := body["checks"].([]any)
+	if !ok || len(checks) != 1 {
+		t.Fatalf("unexpected doctor checks: %+v", body)
+	}
+	first := checks[0].(map[string]any)
+	if first["check_id"] != "invalid_check" || first["reason_code"] != "invalid_check" {
+		t.Fatalf("invalid_check sentinel lost: %+v", first)
+	}
 }

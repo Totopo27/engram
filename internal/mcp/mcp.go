@@ -2076,7 +2076,7 @@ func handleSavePrompt(s *store.Store, cfg MCPConfig, activity *SessionActivity) 
 		content, _ := req.GetArguments()["content"].(string)
 		workspaceDir, workspaceErr := promptWorkspaceDirectory(req.GetArguments())
 		if workspaceErr != nil {
-			return mcp.NewToolResultError("Invalid workspace directory: " + sanitizeErrorMessage(workspaceErr.Error())), nil
+			return mcp.NewToolResultError(sanitizeErrorMessage("Invalid workspace directory: " + workspaceErr.Error())), nil
 		}
 		sessionID, _ := req.GetArguments()["session_id"].(string)
 		projectChoice, _ := req.GetArguments()["project"].(string)
@@ -2391,7 +2391,14 @@ func handleDoctor(s *store.Store, cfg MCPConfig, activities ...*SessionActivity)
 			report, err = runner.RunAll(ctx, scope)
 		}
 		if err != nil {
-			report = diagnostic.ErrorReport(project, errors.New(sanitizeErrorMessage(err.Error())))
+			report = diagnostic.ErrorReport(project, err)
+			safe := sanitizeErrorMessage(err.Error())
+			for i := range report.Checks {
+				report.Checks[i].Message = safe
+				if raw, e := jsonMarshal(map[string]any{"error": safe}); e == nil {
+					report.Checks[i].Evidence = raw
+				}
+			}
 		}
 		out, marshalErr := jsonMarshal(report)
 		if marshalErr != nil {

@@ -15,7 +15,7 @@ import (
 const maxMCPErrorBytes = 512
 
 var (
-	windowsPathPattern = regexp.MustCompile(`(?:[A-Za-z]:[\\/]|\\\\)[^\s"'<>|]+`)
+	windowsPathPattern = regexp.MustCompile(`(^|[^A-Za-z0-9_])(?:[A-Za-z]:[\\/]|\\\\)[^\s"'<>|]+`)
 	posixPathPattern   = regexp.MustCompile(`/(?:Users|home|var|tmp|private|etc|opt|mnt|root|usr|srv|data|run)/[^\s"'<>|]+`)
 	secretLeakPattern  = regexp.MustCompile(`(?i)(?:(?:bearer|basic)\s+["']?[A-Za-z0-9._~+/=-]+["']?|["']?(?:api[_-]?key|token|password|secret)["']?\s*[=:]\s*["']?[^\s"'&;,}]+["']?|sk-[A-Za-z0-9_-]{8,}|gh[pousr]_[A-Za-z0-9_]{8,})`)
 )
@@ -98,7 +98,7 @@ func truncateErrorBytes(s string, maxBytes int) string {
 // while preserving relative configuration hints (e.g. .engram/config.json),
 // and bounds the result to maxMCPErrorBytes on a valid UTF-8 rune boundary.
 func sanitizeErrorMessage(msg string) string {
-	s := windowsPathPattern.ReplaceAllString(msg, "<redacted-path>")
+	s := windowsPathPattern.ReplaceAllString(msg, "${1}<redacted-path>")
 	s = posixPathPattern.ReplaceAllString(s, "<redacted-path>")
 	s = secretLeakPattern.ReplaceAllString(s, "<redacted>")
 	return truncateErrorBytes(s, maxMCPErrorBytes)
