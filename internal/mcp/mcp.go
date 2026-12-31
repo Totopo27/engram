@@ -6,7 +6,7 @@
 //
 // Tool profiles allow agents to load only the tools they need:
 //
-//	engram mcp                    → all 27 tools by default
+//	engram mcp                    → all 28 tools by default
 //	engram mcp --tools=agent      → 23 agent tools
 //	engram mcp --tools=core       → 6 everyday memory tools
 //	engram mcp --tools=admin      → 6 administrative tools
@@ -293,6 +293,7 @@ var ProfileAdmin = map[string]bool{
 	"mem_stats":            true, // only in OpenCode's ENGRAM_TOOLS filter, not in any agent instructions
 	"mem_timeline":         true, // shared with core for chronological context
 	"mem_merge_projects":   true, // destructive curation tool — not for agent use
+	"mem_restore_previous": true, // destructive admin rollback for consolidations
 }
 
 // Profiles maps profile names to their tool sets.
@@ -361,7 +362,7 @@ var coreTools = []coreToolDesc{
 var deferredTools = []string{
 	"mem_update", "mem_review", "mem_pin", "mem_unpin", "mem_suggest_topic_key",
 	"mem_session_start", "mem_session_end", "mem_doctor", "mem_capture_passive",
-	"mem_stats", "mem_delete", "mem_timeline", "mem_merge_projects", "mem_judge_many", "mem_session_finalize", "mem_consolidate",
+	"mem_stats", "mem_delete", "mem_timeline", "mem_merge_projects", "mem_judge_many", "mem_session_finalize", "mem_consolidate", "mem_restore_previous",
 }
 
 // memoryWritingTools contains every registered tool that can mutate persistent
@@ -370,7 +371,7 @@ var memoryWritingTools = []string{
 	"mem_save", "mem_update", "mem_review", "mem_delete",
 	"mem_save_prompt", "mem_pin", "mem_unpin", "mem_session_summary",
 	"mem_session_start", "mem_session_end", "mem_capture_passive",
-	"mem_merge_projects", "mem_judge", "mem_judge_many", "mem_compare", "mem_session_finalize", "mem_consolidate",
+	"mem_merge_projects", "mem_judge", "mem_judge_many", "mem_compare", "mem_session_finalize", "mem_consolidate", "mem_restore_previous",
 }
 
 func hasRegisteredMemoryWriter(allowlist map[string]bool) bool {
@@ -493,6 +494,7 @@ func registerTools(srv *server.MCPServer, s *store.Store, cfg MCPConfig, allowli
 // the handlers are never exposed or invoked, and no write worker is started.
 func registerToolsWithQueue(srv *server.MCPServer, s *store.Store, cfg MCPConfig, allowlist map[string]bool, activity *SessionActivity, writeQueue *writeQueue) {
 	registerConsolidate(srv, s, allowlist, writeQueue)
+	registerRestorePrevious(srv, s, allowlist, writeQueue)
 	cfg.coreSessionGuidance = maps.Equal(allowlist, ProfileCore)
 	cfg.judgmentUnavailable = !shouldRegister("mem_judge", allowlist)
 	sessionDescription := sessionIDPropertyDescription

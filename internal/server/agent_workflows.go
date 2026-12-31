@@ -92,6 +92,59 @@ func (s *Server) handleConsolidateObservations(w http.ResponseWriter, r *http.Re
 	jsonResponse(w, status, body)
 }
 
+func (s *Server) handleRestorePrevious(w http.ResponseWriter, r *http.Request) {
+	args, ok := decodeWorkflow(w, r)
+	if !ok {
+		return
+	}
+	params, err := agentops.ParseRestorePrevious(args)
+	if err != nil {
+		jsonErrorWithFields(w, http.StatusBadRequest, err.Error(), map[string]any{"code": "invalid_arguments"})
+		return
+	}
+	result, err := s.store.RestorePrevious(params)
+	if err != nil {
+		status, code := http.StatusInternalServerError, "restore_failed"
+		fields := map[string]any{}
+		switch {
+		case errors.Is(err, store.ErrRestoreFingerprintMismatch):
+			status, code = http.StatusConflict, "fingerprint_mismatch"
+			if result != nil {
+				fields["plan"] = agentops.RestorePreviousPlanJSON(result.Plan)
+			}
+		case errors.Is(err, store.ErrObservationProjectMismatch):
+			status, code = http.StatusForbidden, "project_mismatch"
+		case errors.Is(err, store.ErrRestoreSurvivorNotFound):
+			status, code = http.StatusNotFound, "restore_refused"
+		case errors.Is(err, store.ErrExpectedProjectRequired):
+			status, code = http.StatusBadRequest, "invalid_arguments"
+		case errors.Is(err, store.ErrRestoreNotConsolidation),
+			errors.Is(err, store.ErrRestoreSourceMissing),
+			errors.Is(err, store.ErrRestoreSourceNotSuperseded),
+			errors.Is(err, store.ErrRestoreCrossProject),
+			errors.Is(err, store.ErrProjectRequired):
+			status, code = http.StatusBadRequest, "restore_refused"
+		}
+		fields["code"] = code
+		message := err.Error()
+		if status == http.StatusInternalServerError {
+			message = "restore failed"
+		}
+		jsonErrorWithFields(w, status, message, fields)
+		return
+	}
+	body := map[string]any{"status": "preview", "plan": agentops.RestorePreviousPlanJSON(result.Plan)}
+	status := http.StatusOK
+	if result.SoftDeletedSurvivorID > 0 {
+		body["status"] = "restored"
+		body["soft_deleted_survivor_id"] = result.SoftDeletedSurvivorID
+		body["restored_sources"] = result.RestoredSources
+		status = http.StatusCreated
+		s.notifyWrite()
+	}
+	jsonResponse(w, status, body)
+}
+
 func (s *Server) handleJudgeMany(w http.ResponseWriter, r *http.Request) {
 	args, ok := decodeWorkflow(w, r)
 	if !ok {
