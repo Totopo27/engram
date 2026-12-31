@@ -1356,7 +1356,7 @@ func handleCurrentProject(s *store.Store, cfg MCPConfig) server.ToolHandlerFunc 
 		}
 		if res.Error != nil {
 			// REQ-313: not an error response — just surface the info.
-			envelope["error_hint"] = res.Error.Error()
+			envelope["error_hint"] = sanitizeErrorMessage(res.Error.Error())
 		}
 		out, _ := jsonMarshal(envelope)
 		return mcp.NewToolResultText(string(out)), nil
@@ -1952,7 +1952,7 @@ func handleReview(s *store.Store, cfg MCPConfig, activities ...*SessionActivity)
 							upe.AvailableProjects,
 						), nil
 					}
-					return mcp.NewToolResultError(fmt.Sprintf("Project resolution failed: %s", err)), nil
+					return toolStoreError("Project resolution failed", err), nil
 				}
 				projectFilter = detRes.Project
 			}
@@ -2076,7 +2076,7 @@ func handleSavePrompt(s *store.Store, cfg MCPConfig, activity *SessionActivity) 
 		content, _ := req.GetArguments()["content"].(string)
 		workspaceDir, workspaceErr := promptWorkspaceDirectory(req.GetArguments())
 		if workspaceErr != nil {
-			return mcp.NewToolResultError("Invalid workspace directory: " + workspaceErr.Error()), nil
+			return mcp.NewToolResultError("Invalid workspace directory: " + sanitizeErrorMessage(workspaceErr.Error())), nil
 		}
 		sessionID, _ := req.GetArguments()["session_id"].(string)
 		projectChoice, _ := req.GetArguments()["project"].(string)
@@ -2391,7 +2391,7 @@ func handleDoctor(s *store.Store, cfg MCPConfig, activities ...*SessionActivity)
 			report, err = runner.RunAll(ctx, scope)
 		}
 		if err != nil {
-			report = diagnostic.ErrorReport(project, err)
+			report = diagnostic.ErrorReport(project, errors.New(sanitizeErrorMessage(err.Error())))
 		}
 		out, marshalErr := jsonMarshal(report)
 		if marshalErr != nil {
@@ -2534,7 +2534,7 @@ func handleGetObservation(s *store.Store, cfg MCPConfig, activities ...*SessionA
 			}
 			page, err := agentops.ReadHistory(s, id, cursor)
 			if err != nil {
-				return mcp.NewToolResultError(fmt.Sprintf("Failed to read observation history: %v", err)), nil
+				return toolStoreError("Failed to read observation history", err), nil
 			}
 			versions := page.History
 			extra["version_count"] = page.VersionCount

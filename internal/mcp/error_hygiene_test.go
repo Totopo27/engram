@@ -57,18 +57,25 @@ func TestErrorHygiene_ClassifyAndSanitize(t *testing.T) {
 	t.Run("classify store unavailable", func(t *testing.T) {
 		for _, raw := range []string{
 			"sql: database is closed",
+			"connection is already closed",
 			"SQLITE_CORRUPT: database disk image is malformed",
 			"SQLITE_IOERR: disk i/o error",
 			"SQLITE_CANTOPEN: unable to open database file",
+			"SQLITE_READONLY: attempt to write a readonly database",
+			"SQLITE_FULL: database or disk is full",
 			"no such table: observations",
+			"no such column: missing_col",
 		} {
 			code, retryable, safe := classifyStoreError(errors.New(raw))
 			if code != "store_unavailable" || retryable {
 				t.Errorf("%q -> code=%q retryable=%v, want store_unavailable false", raw, code, retryable)
 			}
-			if strings.Contains(safe, "SQLITE_") || strings.Contains(safe, "sql:") || strings.Contains(safe, "observations") {
+			if strings.Contains(safe, "SQLITE_") || strings.Contains(safe, "sql:") || strings.Contains(safe, "observations") || strings.Contains(safe, "missing_col") {
 				t.Errorf("%q safe message leaked internals: %q", raw, safe)
 			}
+		}
+		if code, _, _ := classifyStoreError(errors.New("malformed_payload")); code != "" {
+			t.Errorf("malformed_payload unexpectedly classified as %q", code)
 		}
 	})
 
@@ -102,11 +109,12 @@ func TestErrorHygiene_ClassifyAndSanitize(t *testing.T) {
 	})
 
 	t.Run("sanitize paths secrets and utf8 truncation", func(t *testing.T) {
-		msg := `open C:\Users\alice\AppData\Local\engram\engram.db and /home/bob/.engram/engram.db and /Users/bob/Library/engram.db and /tmp/foo/bar.db failed with Bearer abc.def.ghi sk-secretkey123456 ghp_abcdef123456 api_key=mysecret token=tok123 password=pw123; check .engram/config.json`
+		msg := `open C:\Users\alice\AppData\Local\engram\engram.db D:/data/engram.db \\fileserver\share\engram.db /home/bob/.engram/engram.db /Users/bob/Library/engram.db /tmp/foo/bar.db /usr/local/engram /srv/engram/db /data/engram /run/engram.sock failed with Bearer "abc.def.ghi" Basic dXNlcjpwYXNz sk-secretkey123456 ghp_abcdef123456 api_key="mysecret" token='tok123' {"password": "pw123"}; check .engram/config.json`
 		sanitized := sanitizeErrorMessage(msg)
 		for _, leak := range []string{
-			`C:\Users\alice`, "/home/bob", "/Users/bob", "/tmp/foo",
-			"abc.def.ghi", "sk-secretkey123456", "ghp_abcdef123456", "mysecret", "tok123", "pw123",
+			`C:\Users\alice`, `D:/data/engram.db`, `\\fileserver\share`,
+			"/home/bob", "/Users/bob", "/tmp/foo", "/usr/local", "/srv/engram", "/data/engram", "/run/engram",
+			"abc.def.ghi", "dXNlcjpwYXNz", "sk-secretkey123456", "ghp_abcdef123456", "mysecret", "tok123", "pw123",
 		} {
 			if strings.Contains(sanitized, leak) {
 				t.Errorf("sanitized leaked %q: %s", leak, sanitized)
@@ -126,6 +134,10 @@ func TestErrorHygiene_ClassifyAndSanitize(t *testing.T) {
 		}
 		if len(clipped) > maxMCPErrorBytes {
 			t.Fatalf("len(clipped) = %d > %d", len(clipped), maxMCPErrorBytes)
+		}
+		prefixed := toolStoreError("Very long error prefix", errors.New(longUTF8))
+		if len(callResultText(t, prefixed)) > maxMCPErrorBytes {
+			t.Fatalf("toolStoreError exceeded cap: len=%d > %d", len(callResultText(t, prefixed)), maxMCPErrorBytes)
 		}
 	})
 }
@@ -214,6 +226,7 @@ func TestLab_MCPErrorHygiene_ToolMatrix(t *testing.T) {
 		{"mem_list_projects", map[string]any{}, false, false},
 		{"mem_stats", map[string]any{}, false, false},
 		{"mem_review", map[string]any{"action": "list"}, false, false},
+		{"mem_review", map[string]any{"action": "list", "project": "alpha"}, false, false},
 		{"mem_review", map[string]any{"action": "mark_reviewed", "observation_id": id1, "project": "alpha"}, false, true},
 		{"mem_save", map[string]any{"title": "t", "content": "c", "project": "alpha"}, false, true},
 		{"mem_update", map[string]any{"id": id1, "title": "t2", "expected_project": "alpha"}, false, false},

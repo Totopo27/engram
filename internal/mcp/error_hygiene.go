@@ -15,9 +15,9 @@ import (
 const maxMCPErrorBytes = 512
 
 var (
-	windowsPathPattern = regexp.MustCompile(`[A-Za-z]:\\[^\s"'<>|]+`)
-	posixPathPattern   = regexp.MustCompile(`/(?:Users|home|var|tmp|private|etc|opt|mnt|root)/[^\s"'<>|]+`)
-	secretLeakPattern  = regexp.MustCompile(`(?i)(?:bearer\s+[A-Za-z0-9._~+/=-]+|(?:api[_-]?key|token|password|secret)\s*[=:]\s*[^\s"'&;,]+|sk-[A-Za-z0-9_-]{8,}|gh[pousr]_[A-Za-z0-9_]{8,})`)
+	windowsPathPattern = regexp.MustCompile(`(?:[A-Za-z]:[\\/]|\\\\)[^\s"'<>|]+`)
+	posixPathPattern   = regexp.MustCompile(`/(?:Users|home|var|tmp|private|etc|opt|mnt|root|usr|srv|data|run)/[^\s"'<>|]+`)
+	secretLeakPattern  = regexp.MustCompile(`(?i)(?:(?:bearer|basic)\s+["']?[A-Za-z0-9._~+/=-]+["']?|["']?(?:api[_-]?key|token|password|secret)["']?\s*[=:]\s*["']?[^\s"'&;,}]+["']?|sk-[A-Za-z0-9_-]{8,}|gh[pousr]_[A-Za-z0-9_]{8,})`)
 )
 
 func isInfraErrorCode(code string) bool {
@@ -62,17 +62,36 @@ func classifyStoreError(err error) (code string, retryable bool, safeMsg string)
 		strings.Contains(lower, "sqlite_locked"):
 		return "store_busy", true, "memory store is temporarily busy; retry shortly"
 	case strings.Contains(lower, "database is closed"),
+		strings.Contains(lower, "connection is already closed"),
 		strings.Contains(lower, "sqlite_corrupt"),
 		strings.Contains(lower, "sqlite_ioerr"),
 		strings.Contains(lower, "sqlite_cantopen"),
 		strings.Contains(lower, "sqlite_notadb"),
+		strings.Contains(lower, "sqlite_readonly"),
+		strings.Contains(lower, "sqlite_full"),
 		strings.Contains(lower, "no such table"),
+		strings.Contains(lower, "no such column"),
 		strings.Contains(lower, "disk i/o error"),
 		strings.Contains(lower, "unable to open database file"),
-		strings.Contains(lower, "malformed"):
+		strings.Contains(lower, "database disk image is malformed"):
 		return "store_unavailable", false, "memory store is unavailable; verify database health and restart Engram"
 	}
 	return "", false, sanitizeErrorMessage(err.Error())
+}
+
+func truncateErrorBytes(s string, maxBytes int) string {
+	if len(s) <= maxBytes {
+		return s
+	}
+	const ellipsis = "..."
+	if maxBytes <= len(ellipsis) {
+		return ellipsis[:maxBytes]
+	}
+	end := maxBytes - len(ellipsis)
+	for end > 0 && !utf8.RuneStart(s[end]) {
+		end--
+	}
+	return s[:end] + ellipsis
 }
 
 // sanitizeErrorMessage redacts absolute host paths and credential-like tokens
@@ -82,15 +101,7 @@ func sanitizeErrorMessage(msg string) string {
 	s := windowsPathPattern.ReplaceAllString(msg, "<redacted-path>")
 	s = posixPathPattern.ReplaceAllString(s, "<redacted-path>")
 	s = secretLeakPattern.ReplaceAllString(s, "<redacted>")
-	if len(s) <= maxMCPErrorBytes {
-		return s
-	}
-	const ellipsis = "..."
-	end := maxMCPErrorBytes - len(ellipsis)
-	for end > 0 && !utf8.RuneStart(s[end]) {
-		end--
-	}
-	return s[:end] + ellipsis
+	return truncateErrorBytes(s, maxMCPErrorBytes)
 }
 
 // toolStoreError formats store/infrastructure errors as structured errorWithMeta
@@ -102,13 +113,13 @@ func toolStoreError(prefix string, err error) *mcp.CallToolResult {
 		if prefix != "" {
 			msg = prefix + ": " + safeMsg
 		}
-		res := errorWithMeta(code, msg, nil)
+		res := errorWithMeta(code, truncateErrorBytes(msg, maxMCPErrorBytes), nil)
 		addErrorMetadata(res, map[string]any{"retryable": retryable})
 		return res
 	}
-	msg := sanitizeErrorMessage(err.Error())
+	msg := err.Error()
 	if prefix != "" {
 		msg = prefix + ": " + msg
 	}
-	return mcp.NewToolResultError(msg)
+	return mcp.NewToolResultError(sanitizeErrorMessage(msg))
 }
