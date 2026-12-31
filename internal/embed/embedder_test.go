@@ -157,8 +157,22 @@ func TestHTTPClient_WithTimeout(t *testing.T) {
 	if longer.client.Timeout != 5*time.Second {
 		t.Fatalf("derived timeout = %v, want 5s", longer.client.Timeout)
 	}
-	if longer.endpoint != orig.endpoint || longer.model != orig.model || longer.apiKey != orig.apiKey {
+	if longer.endpoint != orig.endpoint || longer.model != orig.model || (longer.authorize != nil) != (orig.authorize != nil) {
 		t.Fatalf("derived client lost config fields: %+v vs %+v", longer, orig)
+	}
+	var gotAuth string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotAuth = r.Header.Get("Authorization")
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"data":[{"index":0,"embedding":[1,0]}]}`))
+	}))
+	defer srv.Close()
+	authOrig := NewHTTPClient(Config{URL: srv.URL, Model: "all-minilm", APIKey: "tok-123", Timeout: 250 * time.Millisecond})
+	if _, err := authOrig.WithTimeout(time.Second).Embed(context.Background(), []string{"ping"}); err != nil {
+		t.Fatalf("derived client Embed: %v", err)
+	}
+	if gotAuth != "Bearer tok-123" {
+		t.Fatalf("derived client Authorization = %q, want %q", gotAuth, "Bearer tok-123")
 	}
 	fallback := orig.WithTimeout(0)
 	if fallback.client.Timeout != DefaultTimeout {

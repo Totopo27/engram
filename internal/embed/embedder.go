@@ -16,6 +16,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 const (
@@ -27,8 +28,9 @@ const (
 	ReasonInvalidResponse      = "invalid_response"
 	ReasonInsufficientCoverage = "insufficient_coverage"
 
-	DefaultTimeout  = 300 * time.Millisecond
-	maxResponseBody = 16 << 20
+	DefaultTimeout       = 300 * time.Millisecond
+	maxResponseBody      = 16 << 20
+	maxErrorSnippetBytes = 256
 )
 
 // EmbedError classifies embedding failures into deterministic fallback reasons.
@@ -161,12 +163,67 @@ func normalizeEndpointURL(raw string) string {
 	return u.String()
 }
 
+func noRedirectPolicy(*http.Request, []*http.Request) error {
+	return http.ErrUseLastResponse
+}
+
+func validateEndpointURL(endpoint string) error {
+	u, err := url.Parse(endpoint)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.Fragment != "" {
+		return &EmbedError{
+			Reason:  ReasonNotConfigured,
+			Message: "embedding endpoint must be a valid http or https URL",
+		}
+	}
+	return nil
+}
+
+func unwrapTransportError(err error) error {
+	var urlErr *url.Error
+	for errors.As(err, &urlErr) && urlErr.Err != nil {
+		err = urlErr.Err
+	}
+	return err
+}
+
+func sanitizeRedirectMessage(location string) string {
+	const suffix = ": embedding client does not follow redirects"
+	if parsed, err := url.Parse(location); err == nil {
+		parsed.User = nil
+		parsed.RawQuery = ""
+		parsed.Fragment = ""
+		if target := parsed.String(); target != "" {
+			return "redirect blocked to " + target + suffix
+		}
+	}
+	return "redirect blocked" + suffix
+}
+
+func formatHTTPErrorSnippet(status int, body []byte) string {
+	trimmed := strings.TrimSpace(string(body))
+	if trimmed == "" || strings.HasPrefix(trimmed, "<") {
+		return fmt.Sprintf("HTTP %d error", status)
+	}
+	return truncateUTF8Bytes(trimmed, maxErrorSnippetBytes)
+}
+
+func truncateUTF8Bytes(s string, maxBytes int) string {
+	if len(s) <= maxBytes {
+		return s
+	}
+	end := maxBytes
+	for end > 0 && !utf8.RuneStart(s[end]) {
+		end--
+	}
+	return s[:end]
+}
+
 // HTTPClient calls an OpenAI-compatible POST /v1/embeddings endpoint using stdlib net/http.
 type HTTPClient struct {
-	endpoint string
-	model    string
-	apiKey   string
-	client   *http.Client
+	endpoint  string
+	model     string
+	authorize func(*http.Request)
+	client    *http.Client
 }
 
 // NewHTTPClient constructs an HTTPClient with strict timeout and validation defaults.
@@ -175,11 +232,18 @@ func NewHTTPClient(cfg Config) *HTTPClient {
 	if timeout <= 0 {
 		timeout = DefaultTimeout
 	}
+	var authorize func(*http.Request)
+	if key := strings.TrimSpace(cfg.APIKey); key != "" {
+		headerValue := "Bearer " + key
+		authorize = func(req *http.Request) {
+			req.Header.Set("Authorization", headerValue)
+		}
+	}
 	return &HTTPClient{
-		endpoint: normalizeEndpointURL(cfg.URL),
-		model:    strings.TrimSpace(cfg.Model),
-		apiKey:   strings.TrimSpace(cfg.APIKey),
-		client:   &http.Client{Timeout: timeout},
+		endpoint:  normalizeEndpointURL(cfg.URL),
+		model:     strings.TrimSpace(cfg.Model),
+		authorize: authorize,
+		client:    &http.Client{Timeout: timeout, CheckRedirect: noRedirectPolicy},
 	}
 }
 
@@ -200,10 +264,10 @@ func (c *HTTPClient) WithTimeout(timeout time.Duration) *HTTPClient {
 		timeout = DefaultTimeout
 	}
 	return &HTTPClient{
-		endpoint: c.endpoint,
-		model:    c.model,
-		apiKey:   c.apiKey,
-		client:   &http.Client{Timeout: timeout},
+		endpoint:  c.endpoint,
+		model:     c.model,
+		authorize: c.authorize,
+		client:    &http.Client{Timeout: timeout, CheckRedirect: noRedirectPolicy},
 	}
 }
 
@@ -229,6 +293,9 @@ func (c *HTTPClient) Embed(ctx context.Context, inputs []string) ([][]float32, e
 	if c == nil || c.endpoint == "" || c.model == "" {
 		return nil, &EmbedError{Reason: ReasonNotConfigured, Message: "embedding endpoint and model are required"}
 	}
+	if err := validateEndpointURL(c.endpoint); err != nil {
+		return nil, err
+	}
 
 	payload, err := json.Marshal(embedRequest{
 		Model: c.model,
@@ -240,34 +307,44 @@ func (c *HTTPClient) Embed(ctx context.Context, inputs []string) ([][]float32, e
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.endpoint, bytes.NewReader(payload))
 	if err != nil {
-		return nil, &EmbedError{Reason: ReasonNotConfigured, Message: "build request", Err: err}
+		return nil, &EmbedError{Reason: ReasonNotConfigured, Message: "invalid embedding request"}
 	}
 	req.Header.Set("Content-Type", "application/json")
-	if c.apiKey != "" {
-		req.Header.Set("Authorization", "Bearer "+c.apiKey)
+	if c.authorize != nil {
+		c.authorize(req)
 	}
 
 	resp, err := c.client.Do(req)
 	if err != nil {
-		reason := FallbackReason(err)
-		return nil, &EmbedError{Reason: reason, Message: "request failed", Err: err}
+		cause := unwrapTransportError(err)
+		reason := FallbackReason(cause)
+		return nil, &EmbedError{Reason: reason, Message: "request failed", Err: cause}
 	}
 	defer func() { _ = resp.Body.Close() }()
 
 	body, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBody+1))
 	if err != nil {
-		reason := FallbackReason(err)
-		return nil, &EmbedError{Reason: reason, Message: "read response body", Err: err}
+		cause := unwrapTransportError(err)
+		reason := FallbackReason(cause)
+		return nil, &EmbedError{Reason: reason, Message: "read response body", Err: cause}
 	}
 	if len(body) > maxResponseBody {
 		return nil, &EmbedError{Reason: ReasonInvalidResponse, Message: "response body exceeds 16 MiB limit"}
+	}
+
+	if resp.StatusCode >= 300 && resp.StatusCode < 400 {
+		return nil, &EmbedError{
+			Reason:     ReasonHTTPError,
+			StatusCode: resp.StatusCode,
+			Message:    sanitizeRedirectMessage(resp.Header.Get("Location")),
+		}
 	}
 
 	if resp.StatusCode != http.StatusOK {
 		return nil, &EmbedError{
 			Reason:     ReasonHTTPError,
 			StatusCode: resp.StatusCode,
-			Message:    strings.TrimSpace(string(body[:min(len(body), 256)])),
+			Message:    formatHTTPErrorSnippet(resp.StatusCode, body),
 		}
 	}
 

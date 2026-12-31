@@ -4,13 +4,16 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"math"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
+	"unicode/utf8"
 )
 
 func TestP5_EmbedURLAndEnvConfig_AdversarialMatrix(t *testing.T) {
@@ -305,6 +308,211 @@ func TestP5_VectorMath_PrecisionBoundariesAndSubnormals(t *testing.T) {
 			if !ok || math.Abs(float64(dp-dpb)) > 1e-5 {
 				t.Errorf("len=%d parity mismatch: dp=%v dpb=%v ok=%v", n, dp, dpb, ok)
 			}
+		}
+	})
+}
+
+func TestP5_HTTPClient_SecurityHardening(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("redirects blocked without contacting target or leaking location secrets", func(t *testing.T) {
+		var targetHits atomic.Int32
+		target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			targetHits.Add(1)
+			_, _ = w.Write([]byte(`{"data":[{"index":0,"embedding":[1,0]}]}`))
+		}))
+		defer target.Close()
+
+		for _, status := range []int{
+			http.StatusMovedPermanently,
+			http.StatusFound,
+			http.StatusTemporaryRedirect,
+			http.StatusPermanentRedirect,
+		} {
+			t.Run(fmt.Sprintf("status_%d", status), func(t *testing.T) {
+				locations := []string{
+					target.URL + "/steal?secret=1#frag",
+					"https://user:supersecret@evil.example/steal?token=tok_leak#frag",
+				}
+				for _, loc := range locations {
+					srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+						w.Header().Set("Location", loc)
+						w.WriteHeader(status)
+					}))
+					orig := NewHTTPClient(Config{URL: srv.URL, Model: "m-test", APIKey: "tok-auth-secret", Timeout: time.Second})
+					clients := []struct {
+						name string
+						c    *HTTPClient
+					}{
+						{"orig", orig},
+						{"with_timeout", orig.WithTimeout(time.Second)},
+					}
+					for _, tc := range clients {
+						_, err := tc.c.Embed(ctx, []string{"hello"})
+						if targetHits.Load() != 0 {
+							srv.Close()
+							t.Fatalf("%s followed redirect to target (%d hits)", tc.name, targetHits.Load())
+						}
+						var ee *EmbedError
+						if !errors.As(err, &ee) || ee.Reason != ReasonHTTPError || ee.StatusCode != status {
+							srv.Close()
+							t.Fatalf("%s err=%v, want EmbedError{Reason:%s StatusCode:%d}", tc.name, err, ReasonHTTPError, status)
+						}
+						msg := err.Error()
+						if !strings.Contains(strings.ToLower(msg), "redirect") {
+							t.Errorf("%s error %q should mention redirect", tc.name, msg)
+						}
+						for _, forbidden := range []string{"supersecret", "tok_leak", "secret=1", "#frag", "tok-auth-secret"} {
+							if strings.Contains(msg, forbidden) {
+								t.Errorf("%s error %q leaked %q", tc.name, msg, forbidden)
+							}
+						}
+					}
+					srv.Close()
+				}
+			})
+		}
+	})
+
+	t.Run("transport errors unwrap url.Error and omit URL credentials", func(t *testing.T) {
+		closedSrv := httptest.NewServer(http.NotFoundHandler())
+		closedParsed, err := url.Parse(closedSrv.URL)
+		if err != nil {
+			t.Fatalf("parse closed url: %v", err)
+		}
+		closedSrv.Close()
+
+		closedURL := fmt.Sprintf("http://user:topsecret@%s/v1?api_key=leak123", closedParsed.Host)
+		cClosed := NewHTTPClient(Config{URL: closedURL, Model: "m-test", Timeout: time.Second})
+		_, err = cClosed.Embed(ctx, []string{"hello"})
+		if got := FallbackReason(err); got != ReasonHTTPError {
+			t.Fatalf("closed reason = %q (err=%v), want %q", got, err, ReasonHTTPError)
+		}
+		for _, forbidden := range []string{"topsecret", "leak123", "api_key"} {
+			if strings.Contains(err.Error(), forbidden) {
+				t.Errorf("connection error %q leaked %q", err.Error(), forbidden)
+			}
+		}
+
+		stalledSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			select {
+			case <-r.Context().Done():
+			case <-time.After(2 * time.Second):
+			}
+		}))
+		defer stalledSrv.Close()
+		stalledParsed, err := url.Parse(stalledSrv.URL)
+		if err != nil {
+			t.Fatalf("parse stalled url: %v", err)
+		}
+		stalledURL := fmt.Sprintf("http://user:topsecret@%s/v1?api_key=leak123", stalledParsed.Host)
+
+		cTimeout := NewHTTPClient(Config{URL: stalledURL, Model: "m-test", Timeout: 40 * time.Millisecond})
+		_, err = cTimeout.Embed(ctx, []string{"hello"})
+		if got := FallbackReason(err); got != ReasonTimeout {
+			t.Fatalf("timeout reason = %q (err=%v), want %q", got, err, ReasonTimeout)
+		}
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Errorf("timeout err=%v should satisfy errors.Is(context.DeadlineExceeded)", err)
+		}
+		for _, forbidden := range []string{"topsecret", "leak123", "api_key"} {
+			if strings.Contains(err.Error(), forbidden) {
+				t.Errorf("timeout error %q leaked %q", err.Error(), forbidden)
+			}
+		}
+
+		cancelCtx, cancel := context.WithCancel(ctx)
+		cancel()
+		_, err = cTimeout.WithTimeout(time.Second).Embed(cancelCtx, []string{"hello"})
+		if !errors.Is(err, context.Canceled) {
+			t.Errorf("canceled err=%v should satisfy errors.Is(context.Canceled)", err)
+		}
+		for _, forbidden := range []string{"topsecret", "leak123", "api_key"} {
+			if strings.Contains(err.Error(), forbidden) {
+				t.Errorf("canceled error %q leaked %q", err.Error(), forbidden)
+			}
+		}
+	})
+
+	t.Run("invalid endpoint URL rejected without echoing input while query params stay valid", func(t *testing.T) {
+		badURLs := []string{
+			"ftp://localhost:11434/v1",
+			"file:///etc/passwd",
+			"https://",
+			"sk-pasted-secret-key",
+			"http://localhost:11434/v1#frag",
+		}
+		for _, raw := range badURLs {
+			c := NewHTTPClient(Config{URL: raw, Model: "m-test", Timeout: time.Second})
+			_, err := c.Embed(ctx, []string{"hello"})
+			if got := FallbackReason(err); got != ReasonNotConfigured {
+				t.Errorf("url=%q reason=%q (err=%v), want %q", raw, got, err, ReasonNotConfigured)
+			}
+			if err != nil && strings.Contains(err.Error(), raw) {
+				t.Errorf("error %q echoed raw invalid URL %q", err.Error(), raw)
+			}
+		}
+
+		var gotRequestURI string
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			gotRequestURI = r.URL.RequestURI()
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"data":[{"index":0,"embedding":[1,0]}]}`))
+		}))
+		defer srv.Close()
+
+		c := NewHTTPClient(Config{URL: srv.URL + "/v1?api-version=2024", Model: "m-test", Timeout: time.Second})
+		if vecs, err := c.Embed(ctx, []string{"hello"}); err != nil || len(vecs) != 1 {
+			t.Fatalf("Azure-style query URL failed: vecs=%v err=%v", vecs, err)
+		}
+		if gotRequestURI != "/v1/embeddings?api-version=2024" {
+			t.Fatalf("RequestURI = %q, want /v1/embeddings?api-version=2024", gotRequestURI)
+		}
+	})
+
+	t.Run("apiKey is not exposed in formatted client structs", func(t *testing.T) {
+		const secret = "tok-super-secret-xyz"
+		c := NewHTTPClient(Config{URL: "http://127.0.0.1:11434", Model: "m", APIKey: secret})
+		c2 := c.WithTimeout(2 * time.Second)
+		for name, v := range map[string]string{
+			"c +%v":  fmt.Sprintf("%+v", c),
+			"c %#v":  fmt.Sprintf("%#v", c),
+			"c2 +%v": fmt.Sprintf("%+v", c2),
+			"c2 %#v": fmt.Sprintf("%#v", c2),
+		} {
+			if strings.Contains(v, secret) {
+				t.Errorf("%s leaked API key: %s", name, v)
+			}
+		}
+	})
+
+	t.Run("non-200 error snippet is UTF-8 safe and hides HTML edge bodies", func(t *testing.T) {
+		utf8Srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusInternalServerError)
+			_, _ = w.Write([]byte(strings.Repeat("é", 200)))
+		}))
+		defer utf8Srv.Close()
+
+		cUTF8 := NewHTTPClient(Config{URL: utf8Srv.URL, Model: "m-test", Timeout: time.Second})
+		_, err := cUTF8.Embed(ctx, []string{"hello"})
+		var ee *EmbedError
+		if !errors.As(err, &ee) || ee.StatusCode != http.StatusInternalServerError {
+			t.Fatalf("utf8 err=%v", err)
+		}
+		if !utf8.ValidString(ee.Message) || len(ee.Message) > 256 {
+			t.Errorf("invalid or oversized UTF-8 snippet: valid=%v len=%d msg=%q", utf8.ValidString(ee.Message), len(ee.Message), ee.Message)
+		}
+
+		htmlSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusBadGateway)
+			_, _ = w.Write([]byte("<html><body>Bad Gateway</body></html>"))
+		}))
+		defer htmlSrv.Close()
+
+		cHTML := NewHTTPClient(Config{URL: htmlSrv.URL, Model: "m-test", Timeout: time.Second})
+		_, err = cHTML.Embed(ctx, []string{"hello"})
+		if !errors.As(err, &ee) || ee.Message != "HTTP 502 error" {
+			t.Errorf("html err=%v, want Message=%q", err, "HTTP 502 error")
 		}
 	})
 }
