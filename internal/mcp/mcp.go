@@ -626,6 +626,10 @@ Examples:
 				mcp.WithString("org",
 					mcp.Description("Optional org — a free-text grouping axis orthogonal to scope. Overrides the org inherited from .engram/config.json for the current directory, if any."),
 				),
+				mcp.WithString("provenance",
+					mcp.Enum(store.ValidProvenances...),
+					mcp.Description("Optional evidence provenance: tool_verified (requires actual tool/test/code evidence, never assumptions), user_stated, agent_inferred, passive_capture, or unknown (default)."),
+				),
 				mcp.WithString("project_choice_reason",
 					mcp.Description("Must be user_selected_after_ambiguous_project, and only after the user explicitly chose one of available_projects from an ambiguous_project error."),
 				),
@@ -676,6 +680,10 @@ Examples:
 				),
 				mcp.WithString("topic_key",
 					mcp.Description("New topic key (normalized internally)"),
+				),
+				mcp.WithString("provenance",
+					mcp.Enum(store.ValidProvenances...),
+					mcp.Description("Optional evidence provenance: tool_verified (requires actual tool/test/code evidence, never assumptions), user_stated, agent_inferred, passive_capture, or unknown."),
 				),
 			),
 			queuedWriteHandler(writeQueue, handleUpdate(s, cfg)),
@@ -1654,6 +1662,18 @@ func handleSaveWithSessionGuidance(s *store.Store, cfg MCPConfig, activity *Sess
 		org, _ := req.GetArguments()["org"].(string)
 		org = strings.TrimSpace(org)
 		projectChoice, _ := req.GetArguments()["project"].(string)
+		var evidenceProvenance string
+		if rawProv, present := req.GetArguments()["provenance"]; present {
+			provStr, ok := rawProv.(string)
+			if !ok {
+				return mcp.NewToolResultError("provenance must be a string"), nil
+			}
+			normProv, err := store.NormalizeProvenance(provStr)
+			if err != nil {
+				return mcp.NewToolResultError("Failed to save: " + err.Error()), nil
+			}
+			evidenceProvenance = normProv
+		}
 		var capturePrompt *bool
 		if value, present := req.GetArguments()["capture_prompt"]; present {
 			option, ok := value.(bool)
@@ -1748,6 +1768,7 @@ func handleSaveWithSessionGuidance(s *store.Store, cfg MCPConfig, activity *Sess
 			Scope:             scope,
 			TopicKey:          topicKey,
 			Org:               org,
+			Provenance:        evidenceProvenance,
 		}, opts)
 		if timing != nil {
 			timing.saved = err == nil
@@ -1901,6 +1922,13 @@ func handleUpdate(s *store.Store, _ MCPConfig) server.ToolHandlerFunc {
 		}
 		if v, ok := req.GetArguments()["topic_key"].(string); ok {
 			update.TopicKey = &v
+		}
+		if rawProv, present := req.GetArguments()["provenance"]; present {
+			v, ok := rawProv.(string)
+			if !ok {
+				return mcp.NewToolResultError("provenance must be a string"), nil
+			}
+			update.Provenance = &v
 		}
 
 		var truncation *store.TruncationMetadata
@@ -2508,15 +2536,22 @@ func handleGetObservation(s *store.Store, cfg MCPConfig, activities ...*SessionA
 		}
 		duplicateMeta := fmt.Sprintf("\nDuplicates: %d", obs.DuplicateCount)
 		revisionMeta := fmt.Sprintf("\nRevisions: %d", obs.RevisionCount)
+		provenanceMeta := ""
+		if obs.Provenance != "" && obs.Provenance != store.ProvenanceUnknown {
+			provenanceMeta = fmt.Sprintf("\nProvenance: %s", obs.Provenance)
+		}
 
 		result := fmt.Sprintf("#%d [%s] %s\n%s\nSession: %s%s%s\nCreated: %s",
 			obs.ID, obs.Type, obs.Title,
 			obs.Content,
-			obs.SessionID, obsProject+scope+topic, toolName+duplicateMeta+revisionMeta,
+			obs.SessionID, obsProject+scope+topic, toolName+provenanceMeta+duplicateMeta+revisionMeta,
 			timeutil.FormatLocal(obs.CreatedAt),
 		)
 
 		extra := map[string]any{}
+		if obs.Provenance != "" && obs.Provenance != store.ProvenanceUnknown {
+			extra["provenance"] = obs.Provenance
+		}
 		if boolArg(req, "include_history", false) {
 			// Bounded paginated history (#1286): a single page of the most recent
 			// versions (or the page continuing before an emitted history_cursor),
@@ -2871,6 +2906,9 @@ func handleJudge(s *store.Store, activity *SessionActivity) server.ToolHandlerFu
 		envelope := map[string]any{
 			"relation": result,
 		}
+		if params.Relation == "supersedes" && s.ProvenanceDowngradeWarning(result.SourceID, result.TargetID) {
+			envelope["downgrade_warning"] = true
+		}
 		out, _ := jsonMarshal(envelope)
 		return mcp.NewToolResultText(string(out)), nil
 	}
@@ -2952,7 +2990,12 @@ func handleCompare(s *store.Store, _ *SessionActivity) server.ToolHandlerFunc {
 		}
 
 		envelope := map[string]any{
-			"sync_id": syncID,
+			"sync_id":           syncID,
+			"source_provenance": obsA.Provenance,
+			"target_provenance": obsB.Provenance,
+		}
+		if relation == "supersedes" && store.IsProvenanceDowngrade(obsA.Provenance, obsB.Provenance) {
+			envelope["downgrade_warning"] = true
 		}
 		out, _ := jsonMarshal(envelope)
 		return mcp.NewToolResultText(string(out)), nil

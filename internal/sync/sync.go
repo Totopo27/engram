@@ -2039,6 +2039,9 @@ func synthesizeMutationsFromChunk(chunk ChunkData) []store.SyncMutation {
 		if obs.SupersededBySyncID != nil {
 			fields["superseded_by_sync_id"] = *obs.SupersededBySyncID
 		}
+		if obs.Provenance != "" {
+			fields["provenance"] = obs.Provenance
+		}
 		payload, err := json.Marshal(fields)
 		if err != nil {
 			continue

@@ -194,6 +194,7 @@ type Observation struct {
 	LastSeenAt         *string `json:"last_seen_at,omitempty"`
 	ReviewAfter        *string `json:"review_after,omitempty"`
 	SupersededBySyncID *string `json:"superseded_by_sync_id,omitempty"`
+	Provenance         string  `json:"provenance,omitempty"`
 	Pinned             bool    `json:"-"`
 	CreatedAt          string  `json:"created_at"`
 	UpdatedAt          string  `json:"updated_at"`
@@ -256,6 +257,7 @@ type SearchPreviewResult struct {
 	Scope       string  `json:"scope"`
 	Org         *string `json:"org,omitempty"`
 	ReviewAfter *string `json:"review_after,omitempty"`
+	Provenance  string  `json:"provenance,omitempty"`
 	Pinned      bool    `json:"-"`
 	CreatedAt   string  `json:"created_at"`
 	Rank        float64 `json:"rank"`
@@ -333,6 +335,7 @@ type AddObservationParams struct {
 	Timings           *WriteTimings      `json:"-"`
 	// Org is a free-text grouping axis orthogonal to Scope (#776). Empty means unset.
 	Org            string `json:"org,omitempty"`
+	Provenance     string `json:"provenance,omitempty"`
 	managedRuntime *managedRuntimeWrite
 }
 
@@ -353,14 +356,15 @@ type AddObservationResult struct {
 }
 
 type UpdateObservationParams struct {
-	Type     *string `json:"type,omitempty"`
-	Title    *string `json:"title,omitempty"`
-	Content  *string `json:"content,omitempty"`
-	Find     *string `json:"find,omitempty"`
-	Replace  *string `json:"replace,omitempty"`
-	Project  *string `json:"project,omitempty"`
-	Scope    *string `json:"scope,omitempty"`
-	TopicKey *string `json:"topic_key,omitempty"`
+	Type       *string `json:"type,omitempty"`
+	Title      *string `json:"title,omitempty"`
+	Content    *string `json:"content,omitempty"`
+	Find       *string `json:"find,omitempty"`
+	Replace    *string `json:"replace,omitempty"`
+	Project    *string `json:"project,omitempty"`
+	Scope      *string `json:"scope,omitempty"`
+	TopicKey   *string `json:"topic_key,omitempty"`
+	Provenance *string `json:"provenance,omitempty"`
 }
 
 type Prompt struct {
@@ -454,6 +458,10 @@ const (
 	searchRecencyHalfScoreDays      = 30.0
 	searchStabilityBoost            = 0.04
 	searchStabilityDiminishingScale = 4.0
+	searchProvenanceToolVerified    = 0.05
+	searchProvenanceUserStated      = 0.03
+	searchProvenanceAgentInferred   = -0.04
+	searchProvenancePassiveCapture  = -0.04
 )
 
 // decayReviewAfterMonths maps observation type → month offset for review_after.
@@ -479,7 +487,7 @@ var legacySyncReviewAfterMonths = map[string]int{
 }
 
 const observationSelectColumns = `id, ifnull(sync_id, '') as sync_id, session_id, type, title, content, tool_name, project,
-	       scope, org, topic_key, revision_count, duplicate_count, last_seen_at, review_after, pinned, created_at, updated_at, deleted_at, superseded_by_sync_id`
+	       scope, org, topic_key, revision_count, duplicate_count, last_seen_at, review_after, pinned, created_at, updated_at, deleted_at, superseded_by_sync_id, ifnull(nullif(provenance, ''), 'unknown') as provenance`
 
 type SyncState struct {
 	TargetKey           string  `json:"target_key"`
@@ -693,6 +701,7 @@ type syncObservationPayload struct {
 	// Raw JSON distinguishes an absent legacy field from an explicit null reset.
 	ReviewAfter        json.RawMessage `json:"review_after,omitempty"`
 	SupersededBySyncID *string         `json:"superseded_by_sync_id,omitempty"`
+	Provenance         string          `json:"provenance,omitempty"`
 	CreatedAt          string          `json:"created_at,omitempty"`
 	UpdatedAt          string          `json:"updated_at,omitempty"`
 	Deleted            bool            `json:"deleted,omitempty"`
@@ -1592,6 +1601,7 @@ func (s *Store) migrateWithObservationCheck(ctx context.Context, checked *observ
 			embedding_model TEXT,
 			embedding_created_at TEXT,
 			org TEXT,
+			provenance TEXT NOT NULL DEFAULT 'unknown',
 			FOREIGN KEY (session_id) REFERENCES sessions(id)
 		);
 
@@ -1798,6 +1808,10 @@ func (s *Store) migrateWithObservationCheck(ctx context.Context, checked *observ
 		{name: "pinned", definition: "BOOLEAN NOT NULL DEFAULT 0"},
 		{name: "updated_at", definition: "TEXT NOT NULL DEFAULT ''"},
 		{name: "deleted_at", definition: "TEXT"},
+		// Mirror org (#776): keep provenance in the primary observations batch
+		// and legacy rebuild so memConflictObsCols stays intact with no extra
+		// PRAGMA table_info(observations) read at startup.
+		{name: "provenance", definition: "TEXT NOT NULL DEFAULT 'unknown'"},
 	}
 	if err := s.addColumnsIfNotExists("observations", observationColumns...); err != nil {
 		return err
@@ -4571,7 +4585,11 @@ func ValidateObservationTitle(title string) error {
 func observationSaveFingerprint(p AddObservationParams, title, content, project, scope, topicKey string, extra ...string) string {
 	h := sha256.New()
 	var length [8]byte
-	for _, v := range append([]string{p.SessionID, p.Type, title, content, p.ToolName, project, scope, topicKey}, extra...) {
+	fields := append([]string{p.SessionID, p.Type, title, content, p.ToolName, project, scope, topicKey}, extra...)
+	if prov := strings.TrimSpace(p.Provenance); prov != "" {
+		fields = append(fields, "provenance", prov)
+	}
+	for _, v := range fields {
 		binary.BigEndian.PutUint64(length[:], uint64(len(v)))
 		h.Write(length[:])
 		h.Write([]byte(v))
@@ -4679,6 +4697,15 @@ func (s *Store) AddObservationWithResult(p AddObservationParams) (AddObservation
 	if err := p.ProjectProvenance.Validate(); err != nil {
 		return AddObservationResult{}, err
 	}
+	// Validate evidence provenance before opening a transaction; keep omitted
+	// input empty so topic_key upserts preserve the existing value.
+	if strings.TrimSpace(p.Provenance) != "" {
+		normProv, err := ValidateExplicitProvenance(p.Provenance)
+		if err != nil {
+			return AddObservationResult{}, err
+		}
+		p.Provenance = normProv
+	}
 	p.Project, _ = NormalizeProject(p.Project)
 	title, content, err := s.prepareObservationBody(p)
 	if err != nil {
@@ -4785,6 +4812,13 @@ func (s *Store) addPreparedObservation(p AddObservationParams, title, content st
 				if err := s.captureObservationVersionTx(tx, prev); err != nil {
 					return err
 				}
+				upsertProvenance := prev.Provenance
+				if strings.TrimSpace(p.Provenance) != "" {
+					upsertProvenance = p.Provenance
+				}
+				if upsertProvenance == "" {
+					upsertProvenance = ProvenanceUnknown
+				}
 				if _, err := s.execHook(tx,
 					`UPDATE observations
 					 SET session_id = ?,
@@ -4797,7 +4831,8 @@ func (s *Store) addPreparedObservation(p AddObservationParams, title, content st
 					     normalized_hash = ?,
 					     revision_count = revision_count + 1,
 					     last_seen_at = datetime('now'),
-					     updated_at = ?
+					     updated_at = ?,
+					     provenance = ?
 					 WHERE id = ?`,
 					p.SessionID,
 					p.Type,
@@ -4808,6 +4843,7 @@ func (s *Store) addPreparedObservation(p AddObservationParams, title, content st
 					nullableString(topicKey),
 					normHash,
 					Now(),
+					upsertProvenance,
 					existingID,
 				); err != nil {
 					return err
@@ -4845,9 +4881,12 @@ func (s *Store) addPreparedObservation(p AddObservationParams, title, content st
 				`UPDATE observations
 				 SET duplicate_count = duplicate_count + 1,
 				     last_seen_at = datetime('now'),
-				     updated_at = ?
+				     updated_at = ?,
+				     provenance = CASE WHEN ? != '' THEN ? ELSE provenance END
 				 WHERE id = ?`,
 				Now(),
+				p.Provenance,
+				p.Provenance,
 				existingID,
 			); err != nil {
 				return err
@@ -5825,12 +5864,17 @@ func (s *Store) validateObservationUpdate(p UpdateObservationParams) error {
 	if p.Content != nil && stripPrivateTags(*p.Content) == "" {
 		return ErrObservationContentRequired
 	}
+	if p.Provenance != nil {
+		if _, err := ValidateExplicitProvenance(*p.Provenance); err != nil {
+			return err
+		}
+	}
 
 	return nil
 }
 
 func (s *Store) updateObservationTx(tx *sql.Tx, id int64, p UpdateObservationParams, expected *string) (*Observation, error) {
-	hasMetadata := p.Type != nil || p.Title != nil || p.Project != nil || p.Scope != nil || p.TopicKey != nil
+	hasMetadata := p.Type != nil || p.Title != nil || p.Project != nil || p.Scope != nil || p.TopicKey != nil || p.Provenance != nil
 	obs, err := s.getObservationTx(tx, id)
 	if errors.Is(err, sql.ErrNoRows) && expected != nil {
 		return nil, ErrObservationNotFound
@@ -5852,6 +5896,10 @@ func (s *Store) updateObservationTx(tx *sql.Tx, id int64, p UpdateObservationPar
 	}
 	scope := obs.Scope
 	topicKey := derefString(obs.TopicKey)
+	provenance := obs.Provenance
+	if provenance == "" {
+		provenance = ProvenanceUnknown
+	}
 
 	if p.Type != nil {
 		typ = *p.Type
@@ -5884,6 +5932,9 @@ func (s *Store) updateObservationTx(tx *sql.Tx, id int64, p UpdateObservationPar
 	if p.TopicKey != nil {
 		topicKey = normalizeTopicKey(*p.TopicKey)
 	}
+	if p.Provenance != nil {
+		provenance = strings.TrimSpace(*p.Provenance)
+	}
 
 	// Capture the pre-update state when the user-visible content (title or
 	// body) actually changes (#184). Metadata-only updates (type, scope,
@@ -5904,7 +5955,8 @@ func (s *Store) updateObservationTx(tx *sql.Tx, id int64, p UpdateObservationPar
 		     topic_key = ?,
 		     normalized_hash = ?,
 		     revision_count = revision_count + 1,
-		     updated_at = ?
+		     updated_at = ?,
+		     provenance = ?
 		 WHERE id = ? AND deleted_at IS NULL`,
 		typ,
 		title,
@@ -5914,6 +5966,7 @@ func (s *Store) updateObservationTx(tx *sql.Tx, id int64, p UpdateObservationPar
 		nullableString(topicKey),
 		hashNormalized(content),
 		Now(),
+		provenance,
 		id,
 	); err != nil {
 		return nil, err
@@ -6355,7 +6408,7 @@ func (s *Store) SearchContext(ctx context.Context, query string, opts SearchOpti
 				if err := tkRows.Scan(
 					&sr.ID, &sr.SyncID, &sr.SessionID, &sr.Type, &sr.Title, &sr.Content,
 					&sr.ToolName, &sr.Project, &sr.Scope, &sr.Org, &sr.TopicKey, &sr.RevisionCount, &sr.DuplicateCount,
-					&sr.LastSeenAt, &sr.ReviewAfter, &sr.Pinned, &sr.CreatedAt, &sr.UpdatedAt, &sr.DeletedAt, &sr.SupersededBySyncID,
+					&sr.LastSeenAt, &sr.ReviewAfter, &sr.Pinned, &sr.CreatedAt, &sr.UpdatedAt, &sr.DeletedAt, &sr.SupersededBySyncID, &sr.Provenance,
 				); err != nil {
 					break
 				}
@@ -6410,7 +6463,7 @@ func (s *Store) SearchContext(ctx context.Context, query string, opts SearchOpti
 		if err := rows.Scan(
 			&sr.ID, &sr.SyncID, &sr.SessionID, &sr.Type, &sr.Title, &sr.Content,
 			&sr.ToolName, &sr.Project, &sr.Scope, &sr.Org, &sr.TopicKey, &sr.RevisionCount, &sr.DuplicateCount,
-			&sr.LastSeenAt, &sr.ReviewAfter, &sr.Pinned, &sr.CreatedAt, &sr.UpdatedAt, &sr.DeletedAt, &sr.SupersededBySyncID,
+			&sr.LastSeenAt, &sr.ReviewAfter, &sr.Pinned, &sr.CreatedAt, &sr.UpdatedAt, &sr.DeletedAt, &sr.SupersededBySyncID, &sr.Provenance,
 			&sr.Rank,
 		); err != nil {
 			if ctxErr := ctx.Err(); ctxErr != nil {
@@ -6477,7 +6530,7 @@ func (s *Store) SearchPreviewsContext(ctx context.Context, query string, opts Se
 		tkSQL := `
 			SELECT id, ifnull(sync_id, '') as sync_id, type, title,
 			       substr(content, 1, 300) as preview, length(content) > 300 as truncated,
-			       project, topic_key, scope, org, review_after, pinned, created_at
+			       project, topic_key, scope, org, review_after, pinned, created_at, ifnull(nullif(provenance, ''), 'unknown') as provenance
 			FROM observations
 			WHERE topic_key = ? AND deleted_at IS NULL
 		`
@@ -6599,13 +6652,13 @@ func buildSearchPromptsFTSQuery(ftsQuery, project string, limit int) (string, []
 
 func buildSearchFTSQuery(ftsQuery string, shortTerms []string, opts SearchOptions, limit int) (string, []any) {
 	return buildSearchFTSQueryWithColumns(`o.id, ifnull(o.sync_id, '') as sync_id, o.session_id, o.type, o.title, o.content, o.tool_name, o.project,
-	       o.scope, o.org, o.topic_key, o.revision_count, o.duplicate_count, o.last_seen_at, o.review_after, o.pinned, o.created_at, o.updated_at, o.deleted_at, o.superseded_by_sync_id`, ftsQuery, shortTerms, opts, limit)
+	       o.scope, o.org, o.topic_key, o.revision_count, o.duplicate_count, o.last_seen_at, o.review_after, o.pinned, o.created_at, o.updated_at, o.deleted_at, o.superseded_by_sync_id, ifnull(nullif(o.provenance, ''), 'unknown') as provenance`, ftsQuery, shortTerms, opts, limit)
 }
 
 func buildSearchPreviewFTSQuery(ftsQuery string, shortTerms []string, opts SearchOptions, limit int) (string, []any) {
 	return buildSearchFTSQueryWithColumns(`o.id, ifnull(o.sync_id, '') as sync_id, o.type, o.title,
 	       substr(o.content, 1, 300) as preview, length(o.content) > 300 as truncated,
-	       o.project, o.topic_key, o.scope, o.org, o.review_after, o.pinned, o.created_at`, ftsQuery, shortTerms, opts, limit)
+	       o.project, o.topic_key, o.scope, o.org, o.review_after, o.pinned, o.created_at, ifnull(nullif(o.provenance, ''), 'unknown') as provenance`, ftsQuery, shortTerms, opts, limit)
 }
 
 func buildSearchFTSQueryWithColumns(columns, ftsQuery string, shortTerms []string, opts SearchOptions, limit int) (string, []any) {
@@ -6620,7 +6673,8 @@ func buildSearchFTSQueryWithColumns(columns, ftsQuery string, shortTerms []strin
 			1.0 +
 			CASE WHEN o.pinned THEN %.2f ELSE 0.0 END +
 			%.2f * (1.0 / (1.0 + MAX(0.0, julianday('now') - COALESCE(julianday(o.last_seen_at), julianday(o.updated_at), julianday(o.created_at), julianday('now'))) / %.1f)) +
-			%.2f * ((MAX(0, COALESCE(o.revision_count, 0)) + MAX(0, COALESCE(o.duplicate_count, 0))) / (MAX(0, COALESCE(o.revision_count, 0)) + MAX(0, COALESCE(o.duplicate_count, 0)) + %.1f))
+			%.2f * ((MAX(0, COALESCE(o.revision_count, 0)) + MAX(0, COALESCE(o.duplicate_count, 0))) / (MAX(0, COALESCE(o.revision_count, 0)) + MAX(0, COALESCE(o.duplicate_count, 0)) + %.1f)) +
+			CASE o.provenance WHEN 'tool_verified' THEN %.2f WHEN 'user_stated' THEN %.2f WHEN 'agent_inferred' THEN %.2f WHEN 'passive_capture' THEN %.2f ELSE 0.0 END
 		)`,
 		rawRank,
 		searchPinnedBoost,
@@ -6628,6 +6682,10 @@ func buildSearchFTSQueryWithColumns(columns, ftsQuery string, shortTerms []strin
 		searchRecencyHalfScoreDays,
 		searchStabilityBoost,
 		searchStabilityDiminishingScale,
+		searchProvenanceToolVerified,
+		searchProvenanceUserStated,
+		searchProvenanceAgentInferred,
+		searchProvenancePassiveCapture,
 	)
 	sqlQ := `
 		SELECT ` + columns + `,
@@ -6816,13 +6874,13 @@ func escapeLIKE(term string) string {
 
 func buildSearchLIKEQuery(terms []string, opts SearchOptions, limit int) (string, []any) {
 	return buildSearchLIKEQueryWithColumns(`o.id, ifnull(o.sync_id, '') as sync_id, o.session_id, o.type, o.title, o.content, o.tool_name, o.project,
-	       o.scope, o.org, o.topic_key, o.revision_count, o.duplicate_count, o.last_seen_at, o.review_after, o.pinned, o.created_at, o.updated_at, o.deleted_at, o.superseded_by_sync_id`, terms, opts, limit)
+	       o.scope, o.org, o.topic_key, o.revision_count, o.duplicate_count, o.last_seen_at, o.review_after, o.pinned, o.created_at, o.updated_at, o.deleted_at, o.superseded_by_sync_id, ifnull(nullif(o.provenance, ''), 'unknown') as provenance`, terms, opts, limit)
 }
 
 func buildSearchPreviewLIKEQuery(terms []string, opts SearchOptions, limit int) (string, []any) {
 	return buildSearchLIKEQueryWithColumns(`o.id, ifnull(o.sync_id, '') as sync_id, o.type, o.title,
 	       substr(o.content, 1, 300) as preview, length(o.content) > 300 as truncated,
-	       o.project, o.topic_key, o.scope, o.org, o.review_after, o.pinned, o.created_at`, terms, opts, limit)
+	       o.project, o.topic_key, o.scope, o.org, o.review_after, o.pinned, o.created_at, ifnull(nullif(o.provenance, ''), 'unknown') as provenance`, terms, opts, limit)
 }
 
 // searchLIKETermGroups builds one escaped condition per term over the columns
@@ -7793,8 +7851,19 @@ func (s *Store) Import(data *ExportData) (*ImportResult, error) {
 			if org == nil {
 				org = existing.Org
 			}
-			if _, err := s.execHook(tx, `UPDATE observations SET session_id = ?, type = ?, title = ?, content = ?, tool_name = CAST(? AS TEXT), project = ?, scope = ?, org = ?, topic_key = ?, normalized_hash = ?, revision_count = ?, duplicate_count = ?, last_seen_at = ?, review_after = ?, pinned = ?, created_at = ?, updated_at = ?, deleted_at = ? WHERE id = ?`,
-				obs.SessionID, obs.Type, obs.Title, obs.Content, obs.ToolName, obs.Project, normalizeScope(obs.Scope), org, nullableString(normalizeTopicKey(derefString(obs.TopicKey))), hashNormalized(obs.Content), revisionCount, duplicateCount, obs.LastSeenAt, obs.ReviewAfter, obs.Pinned, createdAt, obs.UpdatedAt, obs.DeletedAt, existing.ID); err != nil {
+			prov := existing.Provenance
+			if prov == "" {
+				prov = ProvenanceUnknown
+			}
+			if strings.TrimSpace(obs.Provenance) != "" {
+				if normProv, provErr := NormalizeProvenance(obs.Provenance); provErr == nil {
+					prov = normProv
+				} else {
+					prov = ProvenanceUnknown
+				}
+			}
+			if _, err := s.execHook(tx, `UPDATE observations SET session_id = ?, type = ?, title = ?, content = ?, tool_name = CAST(? AS TEXT), project = ?, scope = ?, org = ?, topic_key = ?, normalized_hash = ?, revision_count = ?, duplicate_count = ?, last_seen_at = ?, review_after = ?, pinned = ?, created_at = ?, updated_at = ?, deleted_at = ?, provenance = ? WHERE id = ?`,
+				obs.SessionID, obs.Type, obs.Title, obs.Content, obs.ToolName, obs.Project, normalizeScope(obs.Scope), org, nullableString(normalizeTopicKey(derefString(obs.TopicKey))), hashNormalized(obs.Content), revisionCount, duplicateCount, obs.LastSeenAt, obs.ReviewAfter, obs.Pinned, createdAt, obs.UpdatedAt, obs.DeletedAt, prov, existing.ID); err != nil {
 				return nil, fmt.Errorf("import observation %d: %w", obs.ID, err)
 			}
 			if err := s.preserveObservationProvenanceTx(tx, syncID, obs.SupersededBySyncID); err != nil {
@@ -7803,9 +7872,13 @@ func (s *Store) Import(data *ExportData) (*ImportResult, error) {
 			result.ObservationsUpdated++
 			continue
 		}
+		insertProv, provErr := NormalizeProvenance(obs.Provenance)
+		if provErr != nil {
+			insertProv = ProvenanceUnknown
+		}
 		res, err := s.execHook(tx,
-			`INSERT INTO observations (sync_id, session_id, type, title, content, tool_name, project, scope, org, topic_key, normalized_hash, revision_count, duplicate_count, last_seen_at, review_after, pinned, created_at, updated_at, deleted_at)
-			 SELECT ?, ?, ?, ?, ?, ?, CAST(? AS TEXT), ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+			`INSERT INTO observations (sync_id, session_id, type, title, content, tool_name, project, scope, org, topic_key, normalized_hash, revision_count, duplicate_count, last_seen_at, review_after, pinned, created_at, updated_at, deleted_at, provenance)
+			 SELECT ?, ?, ?, ?, ?, ?, CAST(? AS TEXT), ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
 			 WHERE NOT EXISTS (SELECT 1 FROM observations WHERE sync_id = ?)`,
 			syncID,
 			obs.SessionID,
@@ -7826,6 +7899,7 @@ func (s *Store) Import(data *ExportData) (*ImportResult, error) {
 			obs.CreatedAt,
 			obs.UpdatedAt,
 			obs.DeletedAt,
+			insertProv,
 			syncID,
 		)
 		if err != nil {
@@ -11676,8 +11750,8 @@ func (s *Store) enqueueRescuedProjectMutationsTx(tx *sql.Tx, target string, sess
 	}
 	for _, id := range p.ObservationIDs {
 		var payload syncObservationPayload
-		err := tx.QueryRow(`SELECT sync_id, session_id, type, title, content, tool_name, project, scope, org, topic_key, revision_count, duplicate_count, last_seen_at, created_at, updated_at, deleted_at FROM observations WHERE id = ? AND project = ?`, id, target).
-			Scan(&payload.SyncID, &payload.SessionID, &payload.Type, &payload.Title, &payload.Content, &payload.ToolName, &payload.Project, &payload.Scope, &payload.Org, &payload.TopicKey, &payload.RevisionCount, &payload.DuplicateCount, &payload.LastSeenAt, &payload.CreatedAt, &payload.UpdatedAt, &payload.DeletedAt)
+		err := tx.QueryRow(`SELECT sync_id, session_id, type, title, content, tool_name, project, scope, org, topic_key, revision_count, duplicate_count, last_seen_at, created_at, updated_at, deleted_at, ifnull(nullif(provenance, ''), 'unknown') FROM observations WHERE id = ? AND project = ?`, id, target).
+			Scan(&payload.SyncID, &payload.SessionID, &payload.Type, &payload.Title, &payload.Content, &payload.ToolName, &payload.Project, &payload.Scope, &payload.Org, &payload.TopicKey, &payload.RevisionCount, &payload.DuplicateCount, &payload.LastSeenAt, &payload.CreatedAt, &payload.UpdatedAt, &payload.DeletedAt, &payload.Provenance)
 		if errors.Is(err, sql.ErrNoRows) {
 			continue
 		}
@@ -13691,6 +13765,7 @@ func observationPayloadFromObservation(obs *Observation) syncObservationPayload 
 		LastSeenAt:         obs.LastSeenAt,
 		ReviewAfter:        reviewAfter,
 		SupersededBySyncID: obs.SupersededBySyncID,
+		Provenance:         obs.Provenance,
 		CreatedAt:          obs.CreatedAt,
 		UpdatedAt:          obs.UpdatedAt,
 	}
@@ -13859,9 +13934,13 @@ func (s *Store) applyObservationUpsertTx(tx *sql.Tx, payload syncObservationPayl
 				reviewAfter = &date
 			}
 		}
+		insertProv, provErr := NormalizeProvenance(payload.Provenance)
+		if provErr != nil {
+			insertProv = ProvenanceUnknown
+		}
 		_, err = s.execHook(tx,
-			`INSERT INTO observations (sync_id, session_id, type, title, content, tool_name, project, scope, org, topic_key, normalized_hash, revision_count, duplicate_count, last_seen_at, review_after, created_at, updated_at, deleted_at)
-			 VALUES (?, ?, ?, ?, ?, ?, CAST(? AS TEXT), ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)`,
+			`INSERT INTO observations (sync_id, session_id, type, title, content, tool_name, project, scope, org, topic_key, normalized_hash, revision_count, duplicate_count, last_seen_at, review_after, created_at, updated_at, deleted_at, provenance)
+			 VALUES (?, ?, ?, ?, ?, ?, CAST(? AS TEXT), ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?)`,
 			payload.SyncID,
 			payload.SessionID,
 			payload.Type,
@@ -13879,6 +13958,7 @@ func (s *Store) applyObservationUpsertTx(tx *sql.Tx, payload syncObservationPayl
 			reviewAfter,
 			createdAt,
 			updatedAt,
+			insertProv,
 		)
 		if err != nil {
 			return err
@@ -13917,10 +13997,21 @@ func (s *Store) applyObservationUpsertTx(tx *sql.Tx, payload syncObservationPayl
 	if payload.Org == nil {
 		payload.Org = existing.Org
 	}
+	prov := existing.Provenance
+	if prov == "" {
+		prov = ProvenanceUnknown
+	}
+	if strings.TrimSpace(payload.Provenance) != "" {
+		if normProv, provErr := NormalizeProvenance(payload.Provenance); provErr == nil {
+			prov = normProv
+		} else {
+			prov = ProvenanceUnknown
+		}
+	}
 
 	_, err = s.execHook(tx,
 		`UPDATE observations
-		 SET session_id = ?, type = ?, title = ?, content = ?, tool_name = ?, project = CAST(? AS TEXT), scope = ?, org = ?, topic_key = ?, normalized_hash = ?, revision_count = ?, duplicate_count = ?, last_seen_at = ?, review_after = ?, created_at = ?, updated_at = ?, deleted_at = NULL
+		 SET session_id = ?, type = ?, title = ?, content = ?, tool_name = ?, project = CAST(? AS TEXT), scope = ?, org = ?, topic_key = ?, normalized_hash = ?, revision_count = ?, duplicate_count = ?, last_seen_at = ?, review_after = ?, created_at = ?, updated_at = ?, deleted_at = NULL, provenance = ?
 		 WHERE id = ?`,
 		payload.SessionID,
 		payload.Type,
@@ -13938,6 +14029,7 @@ func (s *Store) applyObservationUpsertTx(tx *sql.Tx, payload syncObservationPayl
 		reviewAfter,
 		createdAt,
 		updatedAt,
+		prov,
 		existing.ID,
 	)
 	if err != nil {
@@ -14148,14 +14240,14 @@ func scanObservationRow(scanner observationScanner, o *Observation) error {
 	return scanner.Scan(
 		&o.ID, &o.SyncID, &o.SessionID, &o.Type, &o.Title, &o.Content,
 		&o.ToolName, &o.Project, &o.Scope, &o.Org, &o.TopicKey, &o.RevisionCount, &o.DuplicateCount, &o.LastSeenAt, &o.ReviewAfter,
-		&o.Pinned, &o.CreatedAt, &o.UpdatedAt, &o.DeletedAt, &o.SupersededBySyncID,
+		&o.Pinned, &o.CreatedAt, &o.UpdatedAt, &o.DeletedAt, &o.SupersededBySyncID, &o.Provenance,
 	)
 }
 
 func scanSearchPreviewRow(scanner observationScanner, r *SearchPreviewResult, withRank bool) error {
 	dest := []any{
 		&r.ID, &r.SyncID, &r.Type, &r.Title, &r.Preview, &r.Truncated,
-		&r.Project, &r.TopicKey, &r.Scope, &r.Org, &r.ReviewAfter, &r.Pinned, &r.CreatedAt,
+		&r.Project, &r.TopicKey, &r.Scope, &r.Org, &r.ReviewAfter, &r.Pinned, &r.CreatedAt, &r.Provenance,
 	}
 	if withRank {
 		dest = append(dest, &r.Rank)
@@ -14385,6 +14477,7 @@ func (s *Store) migrateLegacyObservationsTable() error {
 			-- and the source may not have the column at all when this runs in
 			-- isolation. It stays NULL for every migrated row, as it must.
 			org TEXT,
+			provenance TEXT NOT NULL DEFAULT 'unknown',
 			FOREIGN KEY (session_id) REFERENCES sessions(id)
 		);
 	`); err != nil {
@@ -14939,6 +15032,7 @@ func (s *Store) PassiveCapture(p PassiveCaptureParams) (*PassiveCaptureResult, e
 			Scope:             "project",
 			Org:               org,
 			ToolName:          p.Source,
+			Provenance:        ProvenancePassiveCapture,
 			Timings:           p.Timings,
 		})
 		if err != nil {
