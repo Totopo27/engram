@@ -510,7 +510,7 @@ func TestRestorePrevious_TwoStoreCloudSyncAndTombstoneConvergence(t *testing.T) 
 		t.Fatalf("storeA/storeB diverged:\nA=%+v\nB=%+v", obsMap(expA.Observations), obsMap(expB.Observations))
 	}
 
-	// Export -> Import into fresh storeC (verifies localObservationRestoreBlockedTx admits restored timestamps).
+	// Export -> Import into fresh storeC (backup round-trip parity check).
 	storeC := newRestoreTestStore(t)
 	if _, err := storeC.Import(expA); err != nil {
 		t.Fatalf("storeC.Import: %v", err)
@@ -524,8 +524,92 @@ func TestRestorePrevious_TwoStoreCloudSyncAndTombstoneConvergence(t *testing.T) 
 	_ = srcIDs
 }
 
+func TestRestorePrevious_LocalChunkRestoreSameSecondAndFutureFractional(t *testing.T) {
+	// Direct edge cases for nextRestoreTimestamp.
+	const base = "2026-12-30 20:00:00.500000000"
+	if got := nextRestoreTimestamp(base, base, base); got != "2026-12-30 20:00:00.500000001" {
+		t.Errorf("same-ns nextRestoreTimestamp = %q, want .500000001", got)
+	}
+	if got := nextRestoreTimestamp("2026-12-30 20:00:00.999999999", "", "2026-12-30 20:00:00.100000000"); got != "2026-12-30 20:00:01.000000000" {
+		t.Errorf("sub-second rollover nextRestoreTimestamp = %q, want 20:00:01.000000000", got)
+	}
+	if got := nextRestoreTimestamp("2026-12-30 20:00:00.100000000", "2026-12-30 20:00:05.000000000", "2026-12-30 20:00:02.000000000"); got != "2026-12-30 20:00:05.000000001" {
+		t.Errorf("skewed updated_at nextRestoreTimestamp = %q, want 20:00:05.000000001", got)
+	}
+
+	// End-to-end non-cloud chunk replay through localObservationRestoreBlockedTx.
+	storeA, srcIDs, srcSyncIDs, survivor := seedConsolidatedPair(t, true)
+	storeB := newRestoreTestStore(t)
+	if err := storeB.CreateSession("ses-r", "proj-r", "/tmp/r"); err != nil {
+		t.Fatal(err)
+	}
+
+	// Seed soft-deleted source in storeB with a future fractional deleted_at (.999999999).
+	futureDel := "2099-01-01 00:00:00.999999999"
+	if _, err := storeA.db.Exec(`UPDATE observations SET deleted_at = ?, updated_at = ? WHERE id = ?`, futureDel, futureDel, srcIDs[0]); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := storeB.db.Exec(
+		`INSERT INTO observations (sync_id, session_id, type, title, content, project, scope, created_at, updated_at, deleted_at, superseded_by_sync_id)
+		 VALUES (?, 'ses-r', 'decision', 'Alpha choice', 'old', 'proj-r', 'project', '2026-01-01 00:00:00', ?, ?, ?)`,
+		srcSyncIDs[0], futureDel, futureDel, survivor.SyncID,
+	); err != nil {
+		t.Fatal(err)
+	}
+
+	rp, err := storeA.RestorePrevious(RestorePreviousParams{SurvivorID: survivor.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err := storeA.RestorePrevious(RestorePreviousParams{SurvivorID: survivor.ID, Confirm: true, Fingerprint: rp.Plan.Fingerprint})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var restoredSrc Observation
+	for _, o := range res.RestoredSources {
+		if o.SyncID == srcSyncIDs[0] {
+			restoredSrc = o
+		}
+	}
+	if restoredSrc.UpdatedAt != "2099-01-01 00:00:01.000000000" {
+		t.Fatalf("restored updated_at = %q, want 2099-01-01 00:00:01.000000000", restoredSrc.UpdatedAt)
+	}
+	payloadBytes, err := json.Marshal(observationPayloadFromObservation(&restoredSrc))
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = storeB.withTx(func(tx *sql.Tx) error {
+		return storeB.applyPulledMutationForDomainTx(tx, SyncMutation{
+			Seq:       10,
+			Entity:    SyncEntityObservation,
+			EntityKey: restoredSrc.SyncID,
+			Project:   "proj-r",
+			Op:        SyncOpUpsert,
+			Payload:   string(payloadBytes),
+		}, false, "local", pulledSessionDirectoryAdmission(0))
+	})
+	if err != nil {
+		t.Fatalf("local chunk replay failed: %v", err)
+	}
+	var del sql.NullString
+	if err := storeB.db.QueryRow(`SELECT deleted_at FROM observations WHERE sync_id = ?`, restoredSrc.SyncID).Scan(&del); err != nil || del.Valid {
+		t.Fatalf("storeB source %s not restored by local chunk replay: deleted_at=%+v err=%v", restoredSrc.SyncID, del, err)
+	}
+}
+
 func TestRestorePrevious_UnenrolledSupersedesPendingWithoutCloudJournal(t *testing.T) {
-	s, _, _, survivor := seedConsolidatedPair(t, false)
+	// Enroll -> consolidate (creates pending survivor upsert) -> unenroll -> restore.
+	s, _, _, survivor := seedConsolidatedPair(t, true)
+	var beforeDisp string
+	if err := s.db.QueryRow(`SELECT disposition FROM sync_mutations WHERE entity = 'observation' AND entity_key = ? AND op = 'upsert' ORDER BY seq DESC LIMIT 1`, survivor.SyncID).Scan(&beforeDisp); err != nil {
+		t.Fatalf("find pending survivor upsert: %v", err)
+	}
+	if beforeDisp != "pending" {
+		t.Fatalf("survivor upsert disposition before unenroll = %q, want pending", beforeDisp)
+	}
+	if err := s.UnenrollProject("proj-r"); err != nil {
+		t.Fatalf("UnenrollProject: %v", err)
+	}
 	beforeMut := countAllSyncMutations(t, s)
 
 	rp, err := s.RestorePrevious(RestorePreviousParams{SurvivorID: survivor.ID})
@@ -537,6 +621,13 @@ func TestRestorePrevious_UnenrolledSupersedesPendingWithoutCloudJournal(t *testi
 	}
 	if afterMut := countAllSyncMutations(t, s); afterMut != beforeMut {
 		t.Fatalf("unenrolled rollback added sync mutations: before=%d after=%d", beforeMut, afterMut)
+	}
+	var afterDisp string
+	if err := s.db.QueryRow(`SELECT disposition FROM sync_mutations WHERE entity = 'observation' AND entity_key = ? AND op = 'upsert' ORDER BY seq DESC LIMIT 1`, survivor.SyncID).Scan(&afterDisp); err != nil {
+		t.Fatalf("check survivor upsert disposition: %v", err)
+	}
+	if afterDisp != "superseded" {
+		t.Fatalf("survivor upsert disposition after unenrolled restore = %q, want superseded", afterDisp)
 	}
 }
 

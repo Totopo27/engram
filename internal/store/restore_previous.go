@@ -60,8 +60,9 @@ type RestorePreviousResult struct {
 //     (matching TestProvenanceReceivingLifecycle and preventing peer divergence).
 //   - sync_delete_tombstones rows are deactivated (active=0) without deleting rows or
 //     lowering last_mutation_seq / last_remote_mutation_seq floors.
-//   - Restored updated_at strictly advances past the source's prior deleted_at so
-//     localObservationRestoreBlockedTx admits snapshot Export/Import round-trips.
+//   - Restored updated_at strictly advances past max(src.DeletedAt, src.UpdatedAt)
+//     so local chunk replay (localObservationRestoreBlockedTx) and Import admit
+//     restored rows even within the same second or under fractional-second skew.
 func (s *Store) RestorePrevious(p RestorePreviousParams) (*RestorePreviousResult, error) {
 	var expected *string
 	if p.ExpectedProject != nil {
@@ -134,6 +135,10 @@ func (s *Store) buildRestorePreviousPlanTx(tx *sql.Tx, survivorID int64) (*Resto
 	}
 	survivor.Project = nullableString(canonical)
 
+	if survivor.SyncID == "" {
+		return nil, ErrRestoreNotConsolidation
+	}
+
 	union := make(map[string]struct{})
 	for _, sid := range consolidateSyncIDPattern.FindAllString(lastConsolidateProvenanceSection(survivor.Content), -1) {
 		union[sid] = struct{}{}
@@ -142,10 +147,10 @@ func (s *Store) buildRestorePreviousPlanTx(tx *sql.Tx, survivorID int64) (*Resto
 	if err != nil {
 		return nil, fmt.Errorf("restore previous: lookup superseded sources: %w", err)
 	}
-	defer func() { _ = rows.Close() }()
 	for rows.Next() {
 		var sid string
 		if err := rows.Scan(&sid); err != nil {
+			_ = rows.Close()
 			return nil, fmt.Errorf("restore previous: scan superseded source: %w", err)
 		}
 		if sid != "" {
@@ -153,8 +158,10 @@ func (s *Store) buildRestorePreviousPlanTx(tx *sql.Tx, survivorID int64) (*Resto
 		}
 	}
 	if err := rows.Err(); err != nil {
+		_ = rows.Close()
 		return nil, fmt.Errorf("restore previous: iterate superseded sources: %w", err)
 	}
+	_ = rows.Close()
 	if len(union) == 0 {
 		return nil, ErrRestoreNotConsolidation
 	}
@@ -252,11 +259,22 @@ func restoreFingerprint(survivor Observation, sources []Observation) (string, er
 	return fmt.Sprintf("%x", sha256.Sum256(payload)), nil
 }
 
-func nextRestoreTimestamp(deletedAt, now string) string {
-	delT, delErr := parseObservationTime(deletedAt)
+func nextRestoreTimestamp(deletedAt, updatedAt, now string) string {
 	nowT, nowErr := parseObservationTime(now)
-	if delErr == nil && nowErr == nil && !nowT.After(delT) {
-		return delT.Add(time.Second).UTC().Format("2006-01-02 15:04:05")
+	var floor time.Time
+	hasFloor := false
+	for _, raw := range []string{deletedAt, updatedAt} {
+		t, err := parseObservationTime(raw)
+		if err != nil {
+			continue
+		}
+		if !hasFloor || t.After(floor) {
+			floor = t
+			hasFloor = true
+		}
+	}
+	if hasFloor && nowErr == nil && !nowT.After(floor) {
+		return floor.Add(time.Nanosecond).UTC().Format("2006-01-02 15:04:05.000000000")
 	}
 	return now
 }
@@ -307,7 +325,7 @@ func (s *Store) executeRestorePreviousTx(tx *sql.Tx, plan *RestorePreviousPlan) 
 	restoredSources := make([]Observation, 0, len(plan.Sources))
 	for i := range plan.Sources {
 		src := plan.Sources[i]
-		restoredAt := nextRestoreTimestamp(derefString(src.DeletedAt), now)
+		restoredAt := nextRestoreTimestamp(derefString(src.DeletedAt), src.UpdatedAt, now)
 		res, err := s.execHook(tx,
 			`UPDATE observations
 			 SET deleted_at = NULL,

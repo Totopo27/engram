@@ -96,4 +96,14 @@ func TestRestorePrevious_HTTP(t *testing.T) {
 	if writes != 1 || res["status"] != "restored" {
 		t.Fatalf("restore writes=%d body=%+v", writes, res)
 	}
+
+	// 401 when ENGRAM_HTTP_TOKEN is configured and bearer token is missing.
+	t.Run("requires auth when token configured", func(t *testing.T) {
+		t.Setenv("ENGRAM_HTTP_TOKEN", "test-secret")
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/observations/restore-previous", bytes.NewReader([]byte(`{"survivor_id":1,"expected_project":"alpha"}`))))
+		if w.Code != http.StatusUnauthorized {
+			t.Fatalf("status=%d want=401 body=%s", w.Code, w.Body.String())
+		}
+	})
 }
