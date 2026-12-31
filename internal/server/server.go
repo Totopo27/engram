@@ -544,6 +544,7 @@ func (s *Server) routes() {
 	// Observations
 	s.mux.HandleFunc("GET /observations", s.handleListObservations)
 	s.mux.HandleFunc("GET /observations/recent", s.handleRecentObservations)
+	s.mux.HandleFunc("POST /observations/restore-previous", requireAuth(s.handleRestorePrevious))
 	// Runtime registry preserves save-result, pin, update and delete auth policy.
 	// Topic-key suggestion is read-only and remains open under the local HTTP policy.
 

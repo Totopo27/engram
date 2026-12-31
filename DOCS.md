@@ -1696,6 +1696,12 @@ Deferred Go MCP agent-profile tool for explicit observation consolidation, using
 
 Owner mismatch returns no plan; fingerprint drift returns a fresh preview without writes. Never auto-confirm a replacement plan or retry an uncertain consolidation write. This destructive, non-idempotent operation does not guarantee remote visibility or add Pi-native/HTTP tools. See the [complete consolidation contract and examples](docs/codebase/OBSERVATION-CONSOLIDATION.md#mcp-contract).
 
+### mem_restore_previous
+
+Deferred Go MCP `admin`-profile tool (also exposed at `POST /observations/restore-previous`, outside `ProfileAgent` and the runtime contract inventory) to atomically roll back a consolidation survivor by soft-deleting the survivor and restoring its soft-deleted sources. Required arguments are `survivor_id` and `expected_project`; preview is the default (`confirm: false`) with zero writes, and confirmation requires `confirm: true` with the opaque preview `fingerprint`.
+
+Drift returns `fingerprint_mismatch` (`409` on HTTP) with a replacement plan and zero writes. Restored rows keep `superseded_by_sync_id` as historical audit provenance, deactivate `sync_delete_tombstones` (`active = 0`) without deleting rows or lowering sequence floors, increment `revision_count`, and advance `updated_at` past the prior `deleted_at` so snapshot `Export`/`Import` round-trips admit the restored rows.
+
 ### mem_judge_many
 
 Apply **1..32 caller-authored judgments** in submitted order within one queued MCP write task. Deferred; available in both agent and admin profiles. Each item uses the same validation, project guards and transaction as `mem_judge`; the batch is not an all-or-nothing transaction.

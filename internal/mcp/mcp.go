@@ -293,6 +293,7 @@ var ProfileAdmin = map[string]bool{
 	"mem_stats":            true, // only in OpenCode's ENGRAM_TOOLS filter, not in any agent instructions
 	"mem_timeline":         true, // shared with core for chronological context
 	"mem_merge_projects":   true, // destructive curation tool — not for agent use
+	"mem_restore_previous": true, // destructive admin rollback for consolidations
 }
 
 // Profiles maps profile names to their tool sets.
@@ -493,6 +494,7 @@ func registerTools(srv *server.MCPServer, s *store.Store, cfg MCPConfig, allowli
 // the handlers are never exposed or invoked, and no write worker is started.
 func registerToolsWithQueue(srv *server.MCPServer, s *store.Store, cfg MCPConfig, allowlist map[string]bool, activity *SessionActivity, writeQueue *writeQueue) {
 	registerConsolidate(srv, s, allowlist, writeQueue)
+	registerRestorePrevious(srv, s, allowlist, writeQueue)
 	cfg.coreSessionGuidance = maps.Equal(allowlist, ProfileCore)
 	cfg.judgmentUnavailable = !shouldRegister("mem_judge", allowlist)
 	sessionDescription := sessionIDPropertyDescription

@@ -146,7 +146,7 @@ func TestAgentContractInventoryAndMCPParity(t *testing.T) {
 	}
 	// Exporting the agent profile must not narrow the existing all-tools server.
 	all := NewServer(newMCPTestStore(t)).ListTools()
-	if len(all) != 27 || ResolveTools("") != nil || ResolveTools("all") != nil {
+	if len(all) != 28 || ResolveTools("") != nil || ResolveTools("all") != nil {
 		t.Fatalf("legacy all-tools inventory changed: %d tools", len(all))
 	}
 	wantShared := []string{"mem_judge_many", "mem_session_finalize"}
