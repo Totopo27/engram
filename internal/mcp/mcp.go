@@ -1964,9 +1964,16 @@ func handleReview(s *store.Store, cfg MCPConfig, activities ...*SessionActivity)
 				return respondWithProject(detRes, "No memories need review.", map[string]any{"observations": structured}), nil
 			}
 
+			obsIDs := make([]int64, len(observations))
+			for i, obs := range observations {
+				obsIDs[i] = obs.ID
+			}
+			accessMap, _ := s.GetObservationLocalAccess(obsIDs)
+
 			var b strings.Builder
 			fmt.Fprintf(&b, "Found %d memories needing review:\n\n", len(observations))
 			for i, obs := range observations {
+				stats := store.LocalAccessStatsFor(accessMap, obs.ID)
 				projectDisplay := ""
 				if obs.Project != nil {
 					projectDisplay = fmt.Sprintf(" | project: %s", *obs.Project)
@@ -1975,15 +1982,20 @@ func handleReview(s *store.Store, cfg MCPConfig, activities ...*SessionActivity)
 				if obs.ReviewAfter != nil {
 					reviewDisplay = fmt.Sprintf(" | review_after: %s", *obs.ReviewAfter)
 				}
-				fmt.Fprintf(&b, "[%d] #%d (%s) — %s\n    state: %s%s%s\n",
-					i+1, obs.ID, obs.Type, obs.Title, obs.State(), projectDisplay, reviewDisplay)
+				fmt.Fprintf(&b, "[%d] #%d (%s) — %s\n    state: %s%s%s | accesses: %d (%s)\n",
+					i+1, obs.ID, obs.Type, obs.Title, obs.State(), projectDisplay, reviewDisplay, stats.AccessCount, stats.UsageSignal)
 
 				entry := map[string]any{
-					"id":      obs.ID,
-					"sync_id": obs.SyncID,
-					"title":   obs.Title,
-					"type":    obs.Type,
-					"state":   obs.State(),
+					"id":           obs.ID,
+					"sync_id":      obs.SyncID,
+					"title":        obs.Title,
+					"type":         obs.Type,
+					"state":        obs.State(),
+					"access_count": stats.AccessCount,
+					"usage_signal": stats.UsageSignal,
+				}
+				if stats.LastAccessedAt != "" {
+					entry["last_accessed_at"] = stats.LastAccessedAt
 				}
 				if obs.Project != nil {
 					entry["project"] = *obs.Project
@@ -2570,6 +2582,8 @@ func handleGetObservation(s *store.Store, cfg MCPConfig, activities ...*SessionA
 		if detErr != nil {
 			return readProjectErrorResult(activity, detRes, detErr), nil
 		}
+		// Best-effort local-only access reinforcement after all validations succeed.
+		_ = s.RecordObservationAccess(obs.ID)
 		return respondWithProject(detRes, result, extra), nil
 	}
 }

@@ -999,6 +999,7 @@ func (s *Server) handleGetObservation(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if r.URL.Query().Get("include_history") != "true" {
+		_ = s.store.RecordObservationAccess(obs.ID)
 		jsonResponse(w, http.StatusOK, obs)
 		return
 	}
@@ -1026,6 +1027,8 @@ func (s *Server) handleGetObservation(w http.ResponseWriter, r *http.Request) {
 		*store.Observation
 		agentops.ObservationHistory
 	}{Observation: obs, ObservationHistory: page}
+	// Best-effort local-only access reinforcement after history validation succeeds.
+	_ = s.store.RecordObservationAccess(obs.ID)
 	jsonResponse(w, http.StatusOK, response)
 }
 
@@ -1216,9 +1219,22 @@ func (s *Server) handleReviewList(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	obsIDs := make([]int64, len(observations))
+	for i, obs := range observations {
+		obsIDs[i] = obs.ID
+	}
+	accessMap, _ := s.store.GetObservationLocalAccess(obsIDs)
+
 	structured := make([]map[string]any, 0, len(observations))
 	for _, obs := range observations {
-		structured = append(structured, reviewObservationPayload(obs))
+		entry := reviewObservationPayload(obs)
+		stats := store.LocalAccessStatsFor(accessMap, obs.ID)
+		entry["access_count"] = stats.AccessCount
+		entry["usage_signal"] = stats.UsageSignal
+		if stats.LastAccessedAt != "" {
+			entry["last_accessed_at"] = stats.LastAccessedAt
+		}
+		structured = append(structured, entry)
 	}
 
 	jsonResponse(w, http.StatusOK, map[string]any{

@@ -1566,6 +1566,12 @@ func (s *Store) migrateWithObservationCheck(ctx context.Context, checked *observ
 			summary_sync_id TEXT NOT NULL
 		);
 
+		CREATE TABLE IF NOT EXISTS observation_local_access (
+			observation_id   INTEGER PRIMARY KEY REFERENCES observations(id) ON DELETE CASCADE,
+			access_count     INTEGER NOT NULL DEFAULT 0,
+			last_accessed_at TEXT    NOT NULL
+		);
+
 			CREATE TABLE IF NOT EXISTS observations (
 				id         INTEGER PRIMARY KEY AUTOINCREMENT,
 				sync_id    TEXT,

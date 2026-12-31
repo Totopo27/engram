@@ -68,7 +68,12 @@ func TestMigrateCopyDowngradedFTSCatalog(t *testing.T) {
 				t.Fatal(err)
 			}
 			t.Cleanup(func() { _ = migrated.Close() })
-			if !reflect.DeepEqual(copyLogicalState(t, migrated), logical) {
+			after := copyLogicalState(t, migrated)
+			if after["observation_local_access"] != `{"Columns":["observation_id","access_count","last_accessed_at"],"Rows":null}` {
+				t.Fatalf("unexpected migrated local access table: %s", after["observation_local_access"])
+			}
+			delete(after, "observation_local_access")
+			if !reflect.DeepEqual(after, logical) {
 				t.Fatal("migration changed ordinary table contents")
 			}
 			for _, query := range []string{
