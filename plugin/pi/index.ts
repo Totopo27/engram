@@ -2227,6 +2227,7 @@ const MEMORY_TOOL_SCHEMAS: Record<string, ReturnType<typeof Type.Object>> = {
     all_projects: optionalBoolean("Search across every project; when true project is ignored"),
     match_mode: optionalString("Match mode: omit for any term with the best full matches first; any for any term by relevance only; all when every term must match"),
     response_format: optionalString("Response format: compact for previews and metadata; omit for the existing full response"),
+    include_sources: optionalBoolean("When true, attach bounded, redacted raw source prompts from matched sessions and direct prompt search (including zero-memory rescue). Defaults to false."),
   }),
   mem_save: Type.Object({
     title: Type.String({ description: "Short, searchable title" }),
@@ -2545,6 +2546,7 @@ async function callMemoryTool(toolName: string, params: Record<string, unknown>,
         match_mode: params.match_mode,
         all_projects: params.all_projects,
         response_format: params.response_format,
+        include_sources: params.include_sources,
       })}`);
     case "mem_context":
       if (!params.project) requireResolvedProject();
