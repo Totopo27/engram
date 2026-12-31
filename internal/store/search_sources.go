@@ -196,7 +196,7 @@ func (s *Store) orderedObservationSessionsContext(ctx context.Context, obsIDs []
 	if err != nil {
 		return nil, fmt.Errorf("lookup observation sessions: %w", err)
 	}
-	defer rows.Close()
+	defer func() { _ = rows.Close() }()
 
 	sessionByObs := make(map[int64]string, len(uniqueIDs))
 	for rows.Next() {
@@ -250,7 +250,7 @@ func (s *Store) newestPromptsBySessionContext(ctx context.Context, sessionIDs []
 	if err != nil {
 		return nil, fmt.Errorf("lookup session prompts: %w", err)
 	}
-	defer rows.Close()
+	defer func() { _ = rows.Close() }()
 
 	newest := make(map[string]Prompt, len(sessionIDs))
 	for rows.Next() {
