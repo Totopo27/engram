@@ -138,3 +138,16 @@ for (const [label, params, message, code, expected] of [
     });
   });
 }
+
+test("mem_search exposes and forwards optional since and until temporal filters", async () => {
+  await withSearch(async ({ tool, execute, requests }) => {
+    for (const key of ["since", "until"]) {
+      const field = tool.parameters.args[0][key];
+      assert.ok(field, `${key} must be exposed`);
+      assert.equal(field.kind, "Optional");
+      assert.equal(field.args[0].kind, "String");
+    }
+    await execute({ query: "migration", since: "2026-01-01", until: "2026-01-31" });
+    assert.deepEqual(requests, ["/search?q=migration&project=engram&since=2026-01-01&until=2026-01-31"]);
+  });
+});
