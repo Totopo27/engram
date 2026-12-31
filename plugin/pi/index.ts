@@ -2227,6 +2227,8 @@ const MEMORY_TOOL_SCHEMAS: Record<string, ReturnType<typeof Type.Object>> = {
     all_projects: optionalBoolean("Search across every project; when true project is ignored"),
     match_mode: optionalString("Match mode: omit for any term with the best full matches first; any for any term by relevance only; all when every term must match"),
     response_format: optionalString("Response format: compact for previews and metadata; omit for the existing full response"),
+    since: optionalString("Filter memories created at or after this ISO 8601 date (YYYY-MM-DD) or RFC3339 timestamp. Omit for no lower bound."),
+    until: optionalString("Filter memories created at or before this ISO 8601 date (YYYY-MM-DD, inclusive end of UTC day) or RFC3339 timestamp. Omit for no upper bound."),
   }),
   mem_save: Type.Object({
     title: Type.String({ description: "Short, searchable title" }),
@@ -2545,6 +2547,8 @@ async function callMemoryTool(toolName: string, params: Record<string, unknown>,
         match_mode: params.match_mode,
         all_projects: params.all_projects,
         response_format: params.response_format,
+        since: params.since,
+        until: params.until,
       })}`);
     case "mem_context":
       if (!params.project) requireResolvedProject();
