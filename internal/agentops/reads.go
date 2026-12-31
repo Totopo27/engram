@@ -19,6 +19,16 @@ func SearchPreviews(ctx context.Context, s *store.Store, query string, opts stor
 	return hits, relations, err
 }
 
+// SearchSourcePrompts extracts bounded, redacted raw source prompts for matched
+// observation hits and direct prompt search under one request context.
+func SearchSourcePrompts(ctx context.Context, s *store.Store, query string, hits []store.SearchPreviewResult, opts store.SourcePromptOptions) ([]store.SourcePrompt, error) {
+	obsIDs := make([]int64, 0, len(hits))
+	for _, h := range hits {
+		obsIDs = append(obsIDs, h.ID)
+	}
+	return s.SearchSourcePromptsContext(ctx, query, obsIDs, opts)
+}
+
 // SearchSummary is the result count shared by MCP and compact HTTP. Unless every
 // term was required, hits are no proof that the topic exists, and it says so.
 func SearchSummary(count int, matchMode string) string {

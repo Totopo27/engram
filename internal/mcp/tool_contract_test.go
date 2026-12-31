@@ -492,6 +492,9 @@ func TestMCPToolContractV1(t *testing.T) {
 	if err := removeApprovedOrgDelta(live); err != nil {
 		t.Fatal(err)
 	}
+	if err := removeApprovedSearchIncludeSourcesDelta(live); err != nil {
+		t.Fatal(err)
+	}
 	if err := verifyMCPToolContract(fixture, live, before); err != nil {
 		t.Fatal(err)
 	}
@@ -626,6 +629,26 @@ func removeApprovedOrgDelta(live map[string]mcpToolSchema) error {
 	}
 	delete(tool.Properties, "org")
 	live["mem_list_projects"] = tool
+	return nil
+}
+
+// removeApprovedSearchIncludeSourcesDelta asserts the approved optional boolean
+// include_sources parameter on mem_search, then removes it before comparing
+// against the unchanged v1 baseline fixture.
+func removeApprovedSearchIncludeSourcesDelta(live map[string]mcpToolSchema) error {
+	tool, ok := live["mem_search"]
+	if !ok {
+		return fmt.Errorf("mem_search is missing")
+	}
+	field, ok := tool.Properties["include_sources"]
+	if !ok || !slices.Equal(field.Types, []string{"boolean"}) || len(field.Properties) != 0 || len(field.Required) != 0 || field.Items != nil || len(field.Enum) != 0 || !field.Additional {
+		return fmt.Errorf("mem_search include_sources must retain the optional boolean schema: %#v", field)
+	}
+	if slices.Contains(tool.Required, "include_sources") {
+		return fmt.Errorf("mem_search include_sources must be optional")
+	}
+	delete(tool.Properties, "include_sources")
+	live["mem_search"] = tool
 	return nil
 }
 

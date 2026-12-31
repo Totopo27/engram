@@ -5520,6 +5520,24 @@ func (s *Store) SearchPrompts(query string, project string, limit int) ([]Prompt
 }
 
 func (s *Store) SearchPromptsWithOptions(query string, opts PromptSearchOptions) ([]Prompt, error) {
+	return s.searchPromptsWithOptions(context.Background(), false, query, opts)
+}
+
+// SearchPromptsWithOptionsContext searches stored prompts with cancellation
+// support via ctx.Err() checks and the context-aware query hook.
+func (s *Store) SearchPromptsWithOptionsContext(ctx context.Context, query string, opts PromptSearchOptions) ([]Prompt, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return s.searchPromptsWithOptions(ctx, true, query, opts)
+}
+
+func (s *Store) searchPromptsWithOptions(ctx context.Context, useContext bool, query string, opts PromptSearchOptions) ([]Prompt, error) {
+	if useContext {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+	}
 	mode := opts.MatchMode
 	if mode == "" {
 		mode = "all"
@@ -5568,7 +5586,15 @@ func (s *Store) SearchPromptsWithOptions(query string, opts PromptSearchOptions)
 		}
 	}
 
-	rows, err := s.queryItHook(s.db, sqlQ, args...)
+	var (
+		rows rowScanner
+		err  error
+	)
+	if useContext {
+		rows, err = s.queryItContextHook(ctx, sqlQ, args...)
+	} else {
+		rows, err = s.queryItHook(s.db, sqlQ, args...)
+	}
 	if err != nil {
 		return nil, fmt.Errorf("search prompts: %w", err)
 	}
@@ -5576,13 +5602,26 @@ func (s *Store) SearchPromptsWithOptions(query string, opts PromptSearchOptions)
 
 	var results []Prompt
 	for rows.Next() {
+		if useContext {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+		}
 		var p Prompt
 		if err := rows.Scan(&p.ID, &p.SyncID, &p.SessionID, &p.Content, &p.Project, &p.CreatedAt); err != nil {
 			return nil, err
 		}
 		results = append(results, p)
 	}
-	return results, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if useContext {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+	}
+	return results, nil
 }
 
 // ─── Delete Session ──────────────────────────────────────────────────────────

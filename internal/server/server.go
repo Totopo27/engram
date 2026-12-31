@@ -925,6 +925,19 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request) {
 		jsonError(w, http.StatusBadRequest, fmt.Sprintf("invalid response_format %q: must be \"compact\"", responseFormat))
 		return
 	}
+	includeSources := false
+	if raw := params.Get("include_sources"); raw != "" {
+		parsed, parseErr := strconv.ParseBool(raw)
+		if parseErr != nil {
+			jsonError(w, http.StatusBadRequest, fmt.Sprintf("invalid include_sources %q: must be a boolean", raw))
+			return
+		}
+		includeSources = parsed
+	}
+	if includeSources && responseFormat != "compact" {
+		jsonError(w, http.StatusBadRequest, "include_sources requires response_format=compact on GET /search")
+		return
+	}
 	query := params.Get("q")
 	if query == "" {
 		jsonError(w, http.StatusBadRequest, "q parameter is required")
@@ -961,11 +974,37 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request) {
 			jsonError(w, http.StatusInternalServerError, searchErr.Error())
 			return
 		}
+		var sources []store.SourcePrompt
+		if includeSources {
+			var srcErr error
+			sources, srcErr = agentops.SearchSourcePrompts(r.Context(), s.store, query, previews, store.SourcePromptOptions{
+				Project:   resolved.Project,
+				MatchMode: matchMode,
+			})
+			if srcErr != nil {
+				if errors.Is(srcErr, store.ErrFTSQueryTooLarge) {
+					jsonError(w, http.StatusBadRequest, srcErr.Error())
+					return
+				}
+				jsonError(w, http.StatusInternalServerError, srcErr.Error())
+				return
+			}
+		}
 		summary := agentops.SearchSummary(len(previews), matchMode) + "."
 		if len(previews) == 0 {
-			summary = fmt.Sprintf("No memories found for: %q", query)
+			if includeSources {
+				summary = fmt.Sprintf("Found 0 memories and %d matching source prompts.", len(sources))
+			} else {
+				summary = fmt.Sprintf("No memories found for: %q", query)
+			}
+		} else if includeSources && len(sources) > 0 {
+			summary += fmt.Sprintf(" (+%d source prompts)", len(sources))
 		}
-		jsonResponse(w, http.StatusOK, map[string]any{"result": summary, "results": store.CompactSearchProjection(previews, relations)})
+		payload := map[string]any{"result": summary, "results": store.CompactSearchProjection(previews, relations)}
+		if includeSources {
+			payload["sources"] = sources
+		}
+		jsonResponse(w, http.StatusOK, payload)
 		return
 	}
 	results, err := s.store.SearchContext(r.Context(), query, opts)

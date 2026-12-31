@@ -478,8 +478,9 @@ search tools (which return a tool error). Relation-candidate queries and batched
 conflict-scan source titles share the byte bound; their FTS-only path does not
 use the LIKE term cap. Valid inputs are not silently truncated by this policy.
 
-- `GET /search` — FTS5 search. Query: `?q=QUERY&type=TYPE&project=PROJECT&scope=SCOPE&org=ORG&limit=N&match_mode=any|all&response_format=compact`
+- `GET /search` — FTS5 search. Query: `?q=QUERY&type=TYPE&project=PROJECT&scope=SCOPE&org=ORG&limit=N&match_mode=any|all&response_format=compact&include_sources=true|false`
   - `org` is trimmed; a nonblank value returns only observations with that org, and an omitted or blank value applies no org filter.
+  - `include_sources` is optional (default `false`) and requires `response_format=compact` on `GET /search` (`400` otherwise or for non-boolean values). When `true`, the response includes a bounded, redacted `sources` array (`match_kind`: `"session"` or `"direct"`) and rescues matching raw prompts even when `results` is empty.
   - With `response_format` omitted or empty: `200` with the existing JSON array of full search results.
   - No-result example: `GET /search?q=definitely-no-hit` returns `200` with `[]` (never `null`).
   - Opt in with `response_format=compact`: `200` with `{"result":"Found N memories, best full matches first, then by relevance (they may not contain every term; if they are off topic, try other keywords).","results":[...]}`, or `"Found N memories."` with `match_mode=all`. Each entry has `id`, `sync_id`, `title`, `type`, `state`, `scope`, `pinned`, `preview`, and `truncated`; `project`, nonempty `topic_key`, and `review_after` are conditional. Optional `relations` contains `as_source` and `as_target` annotations, matching MCP compact search semantics.
@@ -1447,6 +1448,8 @@ When `match_mode` is omitted, any term matches, the first half of the limit (rou
 Hits do not prove that the topic exists unless `match_mode` is `"all"`, so the default result text starts with `Found N memories, best full matches first, then by relevance (they may not contain every term; if they are off topic, try other keywords)`. The default is the same for `GET /search`, `engram search` (`--match all|any`) and the TUI. `mem_search_prompts` still requires every term.
 
 Set `all_projects: true` to search across every project instead of the resolved one. This bypasses project detection entirely and ignores the `project` argument, so an agent can recall a decision logged elsewhere without knowing the project key. The response envelope reports `project_source: "all_projects"` and an empty `project` to reflect the cross-project scope.
+
+Set `include_sources: true` (optional, default `false`) to attach bounded, redacted raw source prompts from matched observation sessions (`match_kind: "session"`) and direct prompt matches (`match_kind: "direct"`). Direct rescue runs even when no observations match, allowing recovery of literal symbols or phrases paraphrased away from saved memories. On `GET /search`, `include_sources=true` requires `response_format=compact`.
 
 Scope values accepted by the `scope` parameter: `project` (default), `personal`, `global`. When `scope: personal` is passed without an explicit `project` override, the project filter is cleared and personal observations are searched across all projects (cross-project personal scope).
 
